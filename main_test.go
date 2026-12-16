@@ -23,7 +23,7 @@ func setupTestEnv(t *testing.T, geminiURL string) (config.Config, *store.Store, 
 	dir := t.TempDir()
 
 	cfg := config.Config{
-		ServerName:          "Area 51",
+		ServerName:          "Muse Server",
 		AgentIDs:            map[string]string{"freiren": "111", "budi": "222", "claude": "333"},
 		IDToName:            map[string]string{"111": "freiren", "222": "budi", "333": "claude"},
 		Aliases:             map[string]string{"freiren": "freiren", "frieren": "freiren", "budi": "budi", "999888": "budi", "claude": "claude", "cloude": "claude", "claouder": "claude", "111": "freiren", "222": "budi", "333": "claude"},

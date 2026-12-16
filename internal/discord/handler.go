@@ -133,7 +133,7 @@ func (c *Coordinator) OnDiscordMessage(s *discordgo.Session, m *discordgo.Messag
 	})
 }
 
-// HandleIncoming processes one message according to Area 51 anti-loop and routing rules.
+// HandleIncoming processes one message according to anti-loop and routing rules.
 func (c *Coordinator) HandleIncoming(ctx context.Context, m IncomingMessage) {
 	if botID := c.msg.BotUserID(); botID != "" && m.AuthorID == botID {
 		return
@@ -462,9 +462,9 @@ func (c *Coordinator) createMandorTask(originChan, mandor, fullDesc, briefShown,
 		viaNote = " *(dirapikan Gemini)*"
 	}
 
-	// Tampilkan brief hasil koreksi Gemini di #room-agent sesuai keputusan #4.
+	// Tampilkan brief hasil koreksi Gemini di #room-agent.
 	c.msg.Send(roomChan, fmt.Sprintf(
-		"📋 **BRIEF MANDOR `%s`** untuk <@%s>%s:\n%s\n📊 *Workload pekerja:* %s\nBagi ke pekerja dengan `@budi <tugas>` / `@claude <tugas>`, lalu tutup brief dengan `SELESAI %s`.",
+		"📋 **BRIEF MANDOR `%s`** untuk <@%s>%s:\n%s\n📊 *Workload pekerja:* %s\nBagi ke pekerja dengan `@nama_pekerja <tugas>` (atau `[parent:%s] @pekerja1 ... @pekerja2 ...`).",
 		t.ID, c.cfg.AgentIDs[mandor], viaNote, briefShown, wlSummary, t.ID))
 
 	// Respons cepat ke Bos bila chat berasal dari kanal selain #room-agent (misal #general).
@@ -1129,7 +1129,7 @@ func (c *Coordinator) cmdAlih(m IncomingMessage, text string) {
 		}
 	}
 	if newAgent == "" {
-		c.msg.Send(m.ChannelID, "Sebutkan agent tujuan yang valid, contoh: `!alih "+id+" budi`")
+		c.msg.Send(m.ChannelID, "Sebutkan agent tujuan yang valid, contoh: `!alih "+id+" @agent_baru`")
 		return
 	}
 
@@ -1211,7 +1211,7 @@ func (c *Coordinator) cmdWorkload(channelID string) {
 func (c *Coordinator) cmdHelp(channelID string) {
 	msg := fmt.Sprintf(`📖 **Daftar Perintah Muse Router (%s)**
 **Penugasan & Ringkasan:**
-- Chat bebas / sebut nama agent (mis. `+"`fre suruh budi cek btc`"+` atau `+"`!tugas ...`"+`) → dirapikan ke mandor <@%s>
+- Chat bebas / sebut nama agent (mis. `+"`!tugas ...`"+` atau kalimat langsung) → dirapikan ke mandor <@%s>
 - `+"`!summary`"+` / `+"`!kerjaan`"+` — list ringkas semua yang **sedang dikerjakan** saat ini
 - `+"`!status`"+` — daftar semua tugas aktif/selesai yang belum diarsipkan
 - `+"`!detail <ID>`"+` — lihat deskripsi lengkap, catatan revisi, kendala, & hasil kerja

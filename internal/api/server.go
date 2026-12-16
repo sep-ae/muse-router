@@ -221,7 +221,7 @@ func (s *Server) handleTaskDetail(w http.ResponseWriter, r *http.Request) {
 			idle, _, _ := s.st.PickLeastBusyWorker(s.cfg.WorkerAgents(), s.cfg.SortedAgents(), s.cfg.Reviewer, s.cfg.MaxLoadPerAgent)
 			resp["workloads"] = wls
 			resp["recommended_idle_worker"] = idle
-			resp["mandor_hint"] = "Kamu adalah mandor & reviewer. Cek workloads di atas: seimbangkan beban kerja antar pekerja (budi/claude). Bila pekerja yang disebut bos sedang lebih sibuk dari temannya, kamu boleh langsung alihkan/sarankan ke pekerja yang paling luang. Delegasikan di #room-agent dengan @budi <tugas> atau @claude <tugas>, lalu tutup brief mandor dengan SELESAI <ID>."
+			resp["mandor_hint"] = "Kamu adalah mandor & reviewer. Cek workloads di atas: seimbangkan beban kerja antar pekerja. Bila pekerja yang disebut owner lebih sibuk dari temannya, alihkan/sarankan ke pekerja yang paling luang. Delegasikan di #room-agent dengan [parent:<ID>] @pekerja <tugas>."
 		}
 	}
 
@@ -319,7 +319,7 @@ func (s *Server) handleSimulate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Sender    string `json:"sender"` // "owner" or agent name ("freiren", "budi", "claude")
+		Sender    string `json:"sender"` // "owner" or registered agent name
 		ChannelID string `json:"channel_id"`
 		Content   string `json:"content"`
 	}

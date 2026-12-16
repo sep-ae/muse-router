@@ -78,20 +78,20 @@ func LoadDotEnv(path string) error {
 // Load reads and validates configuration from environment variables.
 func Load(dryRun bool) (Config, error) {
 	c := Config{
-		ServerName:          envOr("SERVER_NAME", "Area 51"),
+		ServerName:          envOr("SERVER_NAME", "Muse Server"),
 		SatpamToken:         strings.TrimSpace(os.Getenv("SATPAM_TOKEN")),
 		AgentIDs:            map[string]string{},
 		IDToName:            map[string]string{},
 		Aliases:             map[string]string{},
 		AgentSkills:         map[string]string{},
 		AgentTokens:         map[string]string{},
-		Reviewer:            strings.ToLower(strings.TrimSpace(envOr("REVIEWER", "freiren"))),
+		Reviewer:            strings.ToLower(strings.TrimSpace(envOr("REVIEWER", "reviewer"))),
 		OwnerID:             strings.TrimSpace(os.Getenv("OWNER_ID")),
 		ReviewChan:          strings.TrimSpace(os.Getenv("REVIEW_CHANNEL_ID")),
 		RoomChan:            strings.TrimSpace(os.Getenv("ROOM_CHANNEL_ID")),
 		APIToken:            strings.TrimSpace(os.Getenv("API_TOKEN")),
 		HTTPAddr:            envOr("HTTP_ADDR", "127.0.0.1:8091"),
-		DataDir:             envOr("DATA_DIR", "/mnt/data/area51"),
+		DataDir:             envOr("DATA_DIR", "/var/lib/muse-router"),
 		MaxReminders:        envInt("MAX_REMINDERS", 3, 1),
 		MaxLoadPerAgent:     envInt("MAX_LOAD_PER_AGENT", 3, 1),
 		MaxRevisionRounds:   envInt("MAX_REVISION_ROUNDS", 3, 1),
@@ -124,7 +124,7 @@ func Load(dryRun bool) (Config, error) {
 
 	rawAgents := strings.TrimSpace(os.Getenv("AGENT_IDS"))
 	if rawAgents == "" {
-		return c, fmt.Errorf("AGENT_IDS kosong — contoh: freiren:111,budi:222,claude:333")
+		return c, fmt.Errorf("AGENT_IDS kosong — contoh: reviewer:111,worker1:222,worker2:333")
 	}
 	ids, toName, err := ParseAgentIDs(rawAgents)
 	if err != nil {
@@ -208,22 +208,6 @@ func (c *Config) registerDefaultAliases() {
 	for name, id := range c.AgentIDs {
 		c.Aliases[name] = name
 		c.Aliases[id] = name
-	}
-	// Built-in typo tolerance for Area 51 roster (Freiren/Frieren, Claude/Cloude/Claouder)
-	builtin := map[string][]string{
-		"freiren": {"frieren", "freiren"},
-		"frieren": {"freiren", "frieren"},
-		"claude":  {"cloude", "claouder", "claud"},
-		"cloude":  {"claude", "claouder", "claud"},
-	}
-	for canonical, list := range builtin {
-		if _, ok := c.AgentIDs[canonical]; ok {
-			for _, al := range list {
-				if _, exists := c.Aliases[al]; !exists {
-					c.Aliases[al] = canonical
-				}
-			}
-		}
 	}
 }
 

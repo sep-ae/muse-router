@@ -1,4 +1,4 @@
-// Muse Router v5.0 (Satpam Area 51) — Hybrid Gemini & SQLite multi-agent Discord coordinator.
+// Muse Router — Hybrid Gemini & SQLite multi-agent Discord coordinator.
 package main
 
 import (
@@ -145,7 +145,7 @@ func runInteractiveChat(cfg config.Config, st *store.Store, rt *router.Router) {
 	fmt.Println("  • Ketik kalimat bebas seolah chat di Discord (mis: 'tolong cek harga btc hari ini')")
 	fmt.Println("  • Tes multi-agent: 'claude audit kontrak ini, budi cari berita ihsg'")
 	fmt.Println("  • Tes perintah: '!help', '!summary', '!workload', '!status', '!detail <id>', '!jadwal tambah 07:00 ringkas btc', '!stop'")
-	fmt.Println("  • Simulasi chat dari bot agent: 'as:budi USUL @claude tarik data Q3'")
+	fmt.Println("  • Simulasi chat dari bot agent: 'as:worker1 USUL @worker2 tarik data Q3'")
 	fmt.Println("  • Ketik 'exit' atau 'keluar' untuk selesai.")
 	fmt.Println("===================================================================")
 

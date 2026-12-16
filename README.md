@@ -1,8 +1,8 @@
-# Muse Router v5.0 (Satpam Area 51)
+# Muse Router
 
-Koordinator & *smart router* multi-agent Discord berbasis **Go + SQLite WAL + Google Gemini API**, dirancang sangat ringan (~20 MB RAM, *single static binary* `linux/arm64`) untuk berjalan 24/7 di perangkat **STB Linux** di balik Cloudflare Tunnel.
+Koordinator & *smart router* multi-agent Discord berbasis **Go + SQLite WAL + Google Gemini API**, dirancang sangat ringan (~20 MB RAM, *single static binary* tanpa CGO) untuk berjalan 24/7 di perangkat Linux kecil seperti STB ARM64 maupun VPS.
 
-Setiap agent AI **Muse** (`@freiren` sebagai Reviewer, `@budi` dan `@claude` sebagai Pekerja) memegang bot Discord sendiri. **Muse Router (`@satpam`)** menjaga aturan main (*anti-loop*), menyeimbangkan beban kerja (*workload balancing*), mengatur persetujuan delegasi antar-agent, dan memastikan kanal `#review` milik Owner selalu bersih tanpa spam maupun kotak *embed* link berita.
+Setiap agent AI (**1 Reviewer/Mandor** + **beberapa Pekerja**) memegang bot Discord sendiri. **Muse Router** menjaga aturan main (*anti-loop*), menyeimbangkan beban kerja (*workload balancing*), mengatur persetujuan delegasi antar-agent, dan memastikan kanal `#review` milik Owner selalu bersih tanpa spam maupun kotak *embed* link berita.
 
 ---
 
@@ -10,45 +10,41 @@ Setiap agent AI **Muse** (`@freiren` sebagai Reviewer, `@budi` dan `@claude` seb
 
 ```mermaid
 flowchart TD
-    Owner["Owner di Discord"] -->|"Chat natural / nama langsung / !tugas"| Router["Muse Router (Go Binary di STB)"]
-    Router <-->|"Routing kalimat bebas + cek beban"| Gemini["Gemini 2.5 Flash API (Fallback Rule-Based)"]
+    Owner["Owner di Discord"] -->|"Chat natural / @agent / !tugas"| Router["Muse Router (Go + SQLite WAL)"]
+    Router <-->|"Koreksi brief + cek beban"| Gemini["Google Gemini API (Fallback Rule-Based)"]
     Router <-->|"ACID Persistence"| SQLite[("SQLite WAL (muse-router.db)")]
 
-    Budi["Bot @budi (Pekerja)"] -->|"USUL tugas bantuan"| Router
-    Router -->|"menunggu_izin + Live Workload"| Freiren["Bot @freiren (Reviewer)"]
-    Freiren -->|"ACC / ACC @claude / TOLAK"| Router
-    Router -->|"HTTP Trigger API"| Claude["Bot @claude (Pekerja)"]
-    Claude -->|"Draf + SELESAI di #room-agent"| Router
-    Freiren -->|"LOLOS di #room-agent + Ringkasan Bersih ke #review"| Review["Kanal #review (Zero Embeds)"]
+    Worker1["Bot @worker1 (Pekerja)"] -->|"USUL tugas bantuan"| Router
+    Router -->|"menunggu_izin + Live Workload"| Reviewer["Bot @reviewer (Mandor)"]
+    Reviewer -->|"ACC / ACC @worker2 / TOLAK"| Router
+    Router -->|"HTTP Trigger API"| Worker2["Bot @worker2 (Pekerja)"]
+    Worker2 -->|"Draf + SELESAI di #room-agent"| Router
+    Reviewer -->|"LOLOS di #room-agent + Ringkasan ke #review"| Review["Kanal #review (Zero Embeds)"]
 ```
 
 ---
 
-## Fitur Utama v5.0
+## Fitur Utama
 
-- **Alur Mandor (`@freiren`) + Korektor Brief Gemini**:
-  - Semua perintah kerja dari Owner (termasuk yang menyebut `budi`/`claude`, singkatan, atau typo seperti `fre suruh budi dan clod`) dirapikan brief-nya oleh **Gemini** (dengan *fallback* deterministik bila limit) lalu diteruskan ke **Mandor `@freiren`** dan ditampilkan di `#room-agent`.
-  - `@freiren` membaca brief + beban kerja *real-time* seluruh pekerja, lalu membagi atau mengalihkan tugas secara seimbang ke `@budi` dan `@claude`.
-  - Bila `@freiren` sedang *offline* (hook mati), Satpam langsung mengabari Owner di Discord dan menahan tugas.
-  - Perintah kontrol (`!stop`, `stop semua`, `!status`, `!workload`, `cek freiren`) tetap dijawab instan oleh Satpam tanpa membangunkan `@freiren`.
+- **Alur Mandor (`@reviewer`) + Korektor Brief Gemini**:
+  - Perintah kerja dari Owner (termasuk singkatan atau kalimat santai) dirapikan brief-nya oleh **Gemini** (dengan *fallback* deterministik bila limit) lalu diteruskan ke **Mandor `@reviewer`** dan ditampilkan di `#room-agent`.
+  - `@reviewer` membaca brief + beban kerja *real-time* seluruh pekerja (`online`/`offline`, kapasitas `aktif/maks`), lalu membagi atau mengalihkan tugas secara seimbang ke pekerja yang paling luang.
+  - Perintah kontrol (`!stop`, `!status`, `!summary`, `!workload`) tetap dijawab instan oleh router tanpa membangunkan agent.
 - **Database SQLite Pure-Go (`modernc.org/sqlite`, Mode WAL)**:
-  - Satu file binary tanpa CGO (mudah di-*cross-compile* dari Windows/CI ke `linux/arm64`), tahan mati lampu, awet untuk eMMC/SD Card STB, dan otomatis memigrasikan `state.json` lama (v4.x) saat pertama dijalankan.
-- **Delegasi Antar-Agent Berjenjang + Workload Balancing (`USUL` → `ACC` / `TOLAK`)**:
-  - Pekerja boleh mengusulkan tugas ke agent lain (`USUL @claude ...` atau `USUL AUTO ...`), tetapi ditahan di status `menunggu_izin` sampai di-ACC Reviewer.
-  - Reviewer mendapat data beban kerja *real-time* seluruh agent dan bisa mengalihkan target (`ACC <ID> @agent_kosong`) agar tidak *overload*, serta pengusul mendapat *callback* `subtugas_selesai` otomatis saat tugas `LOLOS`.
-- **Kanal `#review` Steril & 2-Lapis Anti-Embed Link Eksternal**:
-  - Semua proses draf, revisi, usulan, dan pengingat dikurung di `#room-agent`.
-  - Seluruh URL eksternal otomatis dibungkus `<https://...>` + flag Discord `SUPPRESS_EMBEDS` (`flags: 4`) + auto-suppress embed di `#review` sehingga link berita tampil sebagai *bullet list* bersih tanpa kartu gambar raksasa.
-- **Anti-Spam `KENDALA` & Kontrol Penuh Owner**:
-  - Laporan `KENDALA <id> <alasan>` langsung menghentikan pengingat berulang (ditambah batas aman `MAX_REMINDERS=3`).
-  - Dilengkapi perintah admin `!stop` / `!batal <id|semua>`, `!selesaikan <id>`, `!alih <id> @agent`, `!workload`, `!jadwal`, dan `!arsip`.
-- **6 Pengaman Flow Lapangan Tambahan**:
-  - **Penyimpanan `hasil_kerja` di SQLite**: Teks draf agent otomatis tertangkap dari `#room-agent` atau via `POST /agents/{nama}/submit`, sehingga Reviewer/Pengusul langsung mendapat isi hasil lengkap lewat JSON `/task/{id}`.
-  - **Deteksi Hook `ONLINE` vs `OFFLINE` (*Heartbeat*)**: Polling `trigger.json` mencatat detak jantung tiap agent; agent yang hook-nya mati (>2 menit) otomatis ditandai `⚫ offline` dan dilewati oleh Gemini Router.
-  - **Auto-Forward `LOLOS` ke `#review`**: Bila Reviewer menulis ringkasan di bawah `LOLOS <id>`, Satpam otomatis membersihkan link dan mempostingnya ke `#review`.
-  - **Antrean Otomatis (`status: antrean`)**: Saat kapasitas pekerja penuh (`3/3`), tugas baru masuk antrean tunggu dan jalan otomatis begitu slot kosong.
-  - **Konteks Discord *Reply* & Lampiran**: Kutipan pesan yang di-*reply* dan link gambar/file otomatis disertakan ke deskripsi tugas.
-  - **Jadwal Tugas Rutin Harian (`!jadwal`)**: Eksekusi tugas otomatis tiap hari pada jam `HH:MM` yang ditentukan.
+  - Satu *static binary* tanpa CGO (mudah di-*cross-compile* dari Windows/macOS/CI ke `linux/arm64` atau `linux/amd64`), tahan mati lampu, dan hemat penulisan disk.
+- **Delegasi Antar-Agent Berjenjang (`USUL` -> `ACC` / `TOLAK`)**:
+  - Pekerja boleh mengusulkan sub-tugas ke agent lain (`USUL @worker2 ...` atau `USUL AUTO ...`), tetapi ditahan di status `menunggu_izin` sampai disetujui Reviewer.
+  - Pengusul mendapat *callback* `subtugas_selesai` otomatis saat sub-tugas `LOLOS`.
+- **Kanal `#review` Steril & Anti-Embed Link Eksternal**:
+  - Semua draf, revisi, usulan, dan pengingat dikurung di `#room-agent`.
+  - URL eksternal otomatis dibungkus `<https://...>` + flag Discord `SUPPRESS_EMBEDS` (`flags: 4`) agar tampil sebagai *bullet list* bersih tanpa kartu *preview* raksasa.
+- **6 Pengaman Operasional Lapangan**:
+  - **Penyimpanan `hasil_kerja` di SQLite** (dari `#room-agent` atau `POST /agents/{nama}/submit`).
+  - **Deteksi Hook `ONLINE` vs `OFFLINE` (*Heartbeat*)** dari polling `trigger.json`.
+  - **Auto-Forward `LOLOS` ke `#review`** dengan format link bersih.
+  - **Antrean Otomatis (`status: antrean`)** saat kapasitas pekerja penuh (`MAX_LOAD_PER_AGENT`).
+  - **Konteks Discord *Reply* & Lampiran** otomatis ikut ke deskripsi tugas.
+  - **Jadwal Tugas Rutin Harian (`!jadwal`)** & **Ringkasan Kerja Aktif (`!summary`)**.
 
 ---
 
@@ -58,73 +54,60 @@ flowchart TD
 | :--- | :--- | :--- |
 | `<nama_agent> <tugas>` / `@agent <tugas>` | Owner (+ Reviewer) | Menugaskan langsung (mendukung >1 agent dalam 1 pesan) |
 | `!tugas [<nama>] <deskripsi>` | Owner | Membuat tugas (auto-route via Gemini / workload bila tanpa nama) |
-| `!workload` atau `!beban` | Siapa saja | Menampilkan indikator kapasitas `🟢/🟡/🔴` (`aktif/maks`) tiap agent |
 | `!summary` / `!kerjaan` | Siapa saja | List ringkas seluruh tugas yang **sedang dikerjakan** saat ini |
+| `!workload` atau `!beban` | Siapa saja | Indikator kapasitas `🟢/🟡/🔴` (`aktif/maks`) & status online tiap agent |
 | `!status` | Siapa saja | Daftar tugas aktif & selesai yang belum diarsipkan |
-| `!detail <id>` | Siapa saja | Lihat deskripsi lengkap, catatan revisi, kendala, & hasil kerja |
-| `!help` / `!bantuan` | Siapa saja | Menampilkan ringkasan semua perintah Discord |
-| `!rekap [@agent]` | Siapa saja | Ringkasan beban & aktivitas terakhir tiap agent |
-| `!evaluasi [@agent]` | Siapa saja | Statistik performa (% lolos 1x, rata-rata revisi, durasi kerja nyata) |
-| `!stop` atau `!batal semua` | Owner | Menghentikan seluruh tugas aktif & mematikan semua pengingat |
-| `!batal <id> [alasan]` | Owner | Membatalkan satu tugas spesifik |
-| `!selesaikan <id> [catatan]` | Owner | Menutup selesai tugas yang berstatus `eskalasi` / `terkendala` |
-| `!alih <id> @agent_baru` | Owner / Reviewer | Memindahkan tugas ke agent lain |
-| `!jadwal [tambah HH:MM ...\|hapus id]` | Owner | Mengatur tugas rutin harian otomatis (contoh: `!jadwal tambah 07:00 budi ringkas BTC`) |
-| `!arsip [hari]` | Owner | Mengarsipkan tugas selesai/batal dari daftar aktif |
-| `!ping` | Siapa saja | Cek status router, database, dan mode LLM |
-| `USUL [@agent\|AUTO] <tugas>` | Bot Agent Pekerja | Mengajukan sub-tugas ke agent lain (menunggu ACC Reviewer) |
-| `ACC <id> [@agent_kosong]` | Bot Reviewer | Menyetujui usulan (opsional belokkan ke agent yang kosong) |
-| `TOLAK <id> <alasan>` | Bot Reviewer | Menolak usulan tugas antar-agent |
-| `SELESAI <id>` | Bot Pemilik Tugas | Melaporkan draf di `#room-agent` siap direview |
-| `LOLOS <id>` / `REVISI <id> <catatan>` | Bot Reviewer | Menutup tugas atau meminta perbaikan |
-| `KENDALA <id> <alasan>` | Bot Pemilik / Reviewer | Menandai tugas terhambat & menghentikan pengingat otomatis |
+| `!detail <id>` | Siapa saja | Deskripsi lengkap, catatan revisi, kendala, & hasil kerja |
+| `!rekap [@agent]` / `!evaluasi [@agent]` | Siapa saja | Ringkasan aktivitas & statistik performa (% lolos 1x, durasi nyata) |
+| `!stop` / `!batal <id\|semua>` | Owner | Menghentikan tugas aktif & mematikan pengingat |
+| `!selesaikan <id>` / `!alih <id> @agent` | Owner / Reviewer | Menutup tugas eskalasi atau memindahkan tugas ke agent lain |
+| `!jadwal [tambah HH:MM ...\|hapus id]` | Owner | Mengatur tugas rutin harian otomatis |
+| `!arsip [hari]` / `!ping` / `!help` | Owner / Publik | Arsip tugas lama, cek kesehatan router, & daftar perintah |
+| `USUL [@agent\|AUTO] <tugas>` | Bot Pekerja | Mengajukan sub-tugas ke agent lain (menunggu ACC Reviewer) |
+| `ACC <id> [@agent_kosong]` / `TOLAK <id>` | Bot Reviewer | Menyetujui (bisa alihkan ke yang kosong) atau menolak usulan |
+| `SELESAI <id>` / `LOLOS <id>` / `REVISI <id>` / `KENDALA <id>` | Bot Agent | Siklus penyelesaian, review, revisi, dan pelaporan kendala |
 
 ---
 
-## Endpoint HTTP API
+## Quick Start (Lokal)
 
-| Method & Path | Auth | Keterangan |
-| :--- | :--- | :--- |
-| `GET /health` | Publik | Cek status server & versi |
-| `GET /agents/{nama}/trigger.json` | Publik | Antrean pemicu belum di-*ack* (hanya metadata `id`, `tipe`, `task_id`) |
-| `GET /agents/workload` | Bearer | Kapasitas *real-time* semua agent & rekomendasi pekerja paling luang |
-| `GET /agents/{nama}/task/{id}` | Bearer Agent | Detail tugas + `verified_by_satpam` (+ *live workload* untuk Reviewer) |
-| `POST /agents/{nama}/ack` | Bearer Agent | Konfirmasi `{"trigger_id":"TRG-0001"}` & catat waktu mulai kerja |
-| `POST /agents/{nama}/submit` | Bearer Agent | Simpan teks `hasil_kerja` ke SQLite (`{"task_id":"...","result":"...","mark_done":true}`) |
-| `POST /agents/{nama}/publish` | Bearer Agent | Publikasi pesan bersih anti-embed (`channel: "review"` khusus Reviewer) |
-| `POST /simulate` | Bearer Master | Simulasi chat Discord lokal saat dijalankan dengan flag `--dry-run` |
+1. **Salin konfigurasi contoh**:
+   ```bash
+   cp contoh.env .env
+   ```
+   Isi minimal `AGENT_IDS` (misal `reviewer:111,worker1:222,worker2:333`), `API_TOKEN`, `DATA_DIR=./data`, dan opsional `GEMINI_API_KEY` dari [Google AI Studio](https://aistudio.google.com/apikey).
 
----
-
-## Testing Lokal di Windows / Laptop
-
-1. **Mode Chat Interaktif Terminal (`--chat`, paling gampang buat ngetes parsing Gemini!)**:
-   Isi `GEMINI_API_KEY` kamu di `.env`, lalu jalankan:
-   ```powershell
+2. **Uji Parsing & Alur Chat Interaktif (`--chat`, tanpa Discord)**:
+   ```bash
    go run . --chat
    ```
-   Ketik kalimat bebas langsung di prompt `Bos >` untuk melihat hasil JSON parsing Gemini dan balasan Satpam secara *real-time*!
 
-2. **Jalankan seluruh Unit & Integration Test**:
-   ```powershell
-   go test -v ./...
-   ```
-2. **Mode Simulasi Lokal (`--dry-run`, tanpa menyalakan bot Discord)**:
-   Salin [contoh.env](file:///d:/Proyek/muse-router/contoh.env) ke `.env` (isi `AGENT_IDS=freiren:111,budi:222,claude:333`, `API_TOKEN=tes123`, `DATA_DIR=./data`, dan opsional `GEMINI_API_KEY`), lalu jalankan:
-   ```powershell
+3. **Mode Simulasi HTTP Lokal (`--dry-run`)**:
+   ```bash
    go run . --dry-run
    ```
-   Uji simulasi chat dari terminal lain:
-   ```powershell
-   Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8091/simulate" `
-     -Headers @{ Authorization = "Bearer tes123" } `
-     -ContentType "application/json" `
-     -Body '{"sender":"owner","content":"claude cek kode ini, budi rangkum berita btc"}'
-   ```
-3. **Cross-Compile Binary untuk STB (`linux/arm64`)**:
-   ```powershell
-   $env:CGO_ENABLED="0"; $env:GOOS="linux"; $env:GOARCH="arm64"
-   go build -trimpath -ldflags="-s -w" -o muse-router-linux-arm64 .
+   ```bash
+   curl -X POST http://127.0.0.1:8091/simulate \
+     -H "Authorization: Bearer <API_TOKEN>" \
+     -H "Content-Type: application/json" \
+     -d '{"sender":"owner","content":"worker1 cek kode ini, worker2 rangkum berita"}'
    ```
 
-Panduan lengkap instalasi ke STB dan Cloudflare Tunnel ada di [README-langkah-bangun.md](file:///d:/Proyek/muse-router/README-langkah-bangun.md), sedangkan SOP untuk ditempel ke setiap agent Muse ada di [STANDAR-AGENT-MUSE.md](file:///d:/Proyek/muse-router/STANDAR-AGENT-MUSE.md).
+4. **Jalankan Unit & Integration Test**:
+   ```bash
+   go test -v ./...
+   ```
+
+5. **Cross-Compile Binary untuk Server Linux (`linux/arm64`)**:
+   ```bash
+   CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o muse-router .
+   ```
+
+---
+
+## Dokumentasi Lanjutan
+
+- Panduan instalasi lengkap ke STB/VPS Linux & Cloudflare Tunnel: [README-langkah-bangun.md](file:///d:/Proyek/muse-router/README-langkah-bangun.md)
+- Kontrak kerja / SOP untuk ditempel ke system prompt setiap bot agent: [STANDAR-AGENT-MUSE.md](file:///d:/Proyek/muse-router/STANDAR-AGENT-MUSE.md)
+- Contoh skrip polling agent: [examples/hook-agent.sh](file:///d:/Proyek/muse-router/examples/hook-agent.sh)
+- Lisensi: [LICENSE](file:///d:/Proyek/muse-router/LICENSE) (MIT)
