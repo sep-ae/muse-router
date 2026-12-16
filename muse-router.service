@@ -1,0 +1,17 @@
+[Unit]
+Description=Muse Router v5.0 — Satpam Area 51 (Discord Multi-Agent Coordinator)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root/proyek/muse-router
+EnvironmentFile=/root/.config/muse-router.env
+ExecStart=/root/proyek/muse-router/muse-router
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
