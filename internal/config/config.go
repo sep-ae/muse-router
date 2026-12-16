@@ -34,6 +34,7 @@ type Config struct {
 	MaxSubtaskDepth     int
 	MaxPendingProposals int
 	TriggerRetention    time.Duration
+	HeartbeatTimeout    time.Duration
 	GeminiAPIKey        string
 	GeminiModel         string
 	GeminiBaseURL       string
@@ -97,13 +98,16 @@ func Load(dryRun bool) (Config, error) {
 		MaxSubtaskDepth:     envInt("MAX_SUBTASK_DEPTH", 2, 1),
 		MaxPendingProposals: envInt("MAX_PENDING_PROPOSALS", 3, 1),
 		GeminiAPIKey:        strings.TrimSpace(envOr("GEMINI_API_KEY", os.Getenv("LLM_API_KEY"))),
-		GeminiModel:         envOr("GEMINI_MODEL", "gemini-2.5-flash"),
+		GeminiModel:         envOr("GEMINI_MODEL", "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemma-4-31b-it"),
 		GeminiBaseURL:       strings.TrimRight(envOr("GEMINI_BASE_URL", "https://generativelanguage.googleapis.com/v1beta"), "/"),
 		DryRun:              dryRun,
 	}
 
-	if !dryRun && c.SatpamToken == "" {
-		return c, fmt.Errorf("SATPAM_TOKEN kosong — set lewat file env (atau jalankan dengan --dry-run)")
+	if strings.HasPrefix(c.GeminiAPIKey, "ISI_") || strings.HasPrefix(c.GeminiAPIKey, "TEMPEL_") {
+		c.GeminiAPIKey = ""
+	}
+	if !dryRun && (c.SatpamToken == "" || strings.HasPrefix(c.SatpamToken, "ISI_")) {
+		return c, fmt.Errorf("SATPAM_TOKEN kosong/belum diisi — set lewat file env (atau jalankan dengan --chat / --dry-run)")
 	}
 	if c.APIToken == "" {
 		return c, fmt.Errorf("API_TOKEN kosong — set lewat file env")
@@ -114,6 +118,9 @@ func Load(dryRun bool) (Config, error) {
 
 	retHours := envInt("TRIGGER_RETENTION_HOURS", 72, 1)
 	c.TriggerRetention = time.Duration(retHours) * time.Hour
+
+	hbSec := envInt("HEARTBEAT_TIMEOUT_SECONDS", 120, 15)
+	c.HeartbeatTimeout = time.Duration(hbSec) * time.Second
 
 	rawAgents := strings.TrimSpace(os.Getenv("AGENT_IDS"))
 	if rawAgents == "" {

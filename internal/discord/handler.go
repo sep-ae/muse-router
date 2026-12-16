@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bwmarrin/discordgo"
@@ -18,15 +19,17 @@ import (
 )
 
 // IncomingMessage abstracts a Discord message event so both live Discord sessions
-// and local dry-run / unit tests execute the exact same coordinator logic.
+// and local dry-run / interactive --chat / unit tests execute the exact same coordinator logic.
 type IncomingMessage struct {
-	ID          string
-	GuildID     string
-	ChannelID   string
-	AuthorID    string
-	AuthorIsBot bool
-	Content     string
-	HasEmbeds   bool
+	ID             string
+	GuildID        string
+	ChannelID      string
+	AuthorID       string
+	AuthorIsBot    bool
+	Content        string
+	HasEmbeds      bool
+	ReplyContent   string
+	AttachmentURLs []string
 }
 
 // Messenger abstracts outbound Discord actions.
@@ -74,21 +77,24 @@ func (m *SessionMessenger) BotUserID() string {
 	return m.Session.State.User.ID
 }
 
-// Coordinator orchestrates Discord commands, agent protocol messages, workload checks, and reminders.
+// Coordinator orchestrates Discord commands, agent protocol messages, workload checks, queues, schedules, and reminders.
 type Coordinator struct {
-	cfg config.Config
-	st  *store.Store
-	rt  *router.Router
-	msg Messenger
+	cfg     config.Config
+	st      *store.Store
+	rt      *router.Router
+	msg     Messenger
+	draftMu sync.Mutex
+	drafts  map[string]string // latest non-protocol draft message posted by each agent
 }
 
 // NewCoordinator constructs a new Coordinator.
 func NewCoordinator(cfg config.Config, st *store.Store, rt *router.Router, msg Messenger) *Coordinator {
 	return &Coordinator{
-		cfg: cfg,
-		st:  st,
-		rt:  rt,
-		msg: msg,
+		cfg:    cfg,
+		st:     st,
+		rt:     rt,
+		msg:    msg,
+		drafts: map[string]string{},
 	}
 }
 
@@ -96,6 +102,7 @@ var (
 	reTaskID         = regexp.MustCompile(`(?i)\b(T-\d+|\d{8}-\d{4})\b`)
 	reParentTag      = regexp.MustCompile(`(?i)\[?parent:(T-\d+|\d{8}-\d{4})\]?`)
 	reNaturalKendala = regexp.MustCompile(`(?i)^(kendala\s+(T-\d+|\d{8}-\d{4})|(T-\d+|\d{8}-\d{4})\s*[-—:]\s*kendala\b|catatan\s+(T-\d+|\d{8}-\d{4})\s*:.*kendala)`)
+	reJamMenit       = regexp.MustCompile(`^([01]\d|2[0-3]):([0-5]\d)$`)
 )
 
 // OnDiscordMessage adapts a live discordgo.MessageCreate event to HandleIncoming.
@@ -103,14 +110,26 @@ func (c *Coordinator) OnDiscordMessage(s *discordgo.Session, m *discordgo.Messag
 	if m == nil || m.Author == nil {
 		return
 	}
+	replyText := ""
+	if m.ReferencedMessage != nil {
+		replyText = strings.TrimSpace(m.ReferencedMessage.Content)
+	}
+	var attURLs []string
+	for _, att := range m.Attachments {
+		if att != nil && att.URL != "" {
+			attURLs = append(attURLs, att.URL)
+		}
+	}
 	c.HandleIncoming(context.Background(), IncomingMessage{
-		ID:          m.ID,
-		GuildID:     m.GuildID,
-		ChannelID:   m.ChannelID,
-		AuthorID:    m.Author.ID,
-		AuthorIsBot: m.Author.Bot,
-		Content:     m.Content,
-		HasEmbeds:   len(m.Embeds) > 0,
+		ID:             m.ID,
+		GuildID:        m.GuildID,
+		ChannelID:      m.ChannelID,
+		AuthorID:       m.Author.ID,
+		AuthorIsBot:    m.Author.Bot,
+		Content:        m.Content,
+		HasEmbeds:      len(m.Embeds) > 0,
+		ReplyContent:   replyText,
+		AttachmentURLs: attURLs,
 	})
 }
 
@@ -127,7 +146,7 @@ func (c *Coordinator) HandleIncoming(ctx context.Context, m IncomingMessage) {
 		c.msg.SuppressEmbeds(m.ChannelID, m.ID)
 	}
 
-	if text == "" {
+	if text == "" && len(m.AttachmentURLs) == 0 {
 		return
 	}
 	lower := strings.ToLower(text)
@@ -140,7 +159,6 @@ func (c *Coordinator) HandleIncoming(ctx context.Context, m IncomingMessage) {
 	}
 
 	if m.AuthorIsBot {
-		// Unregistered bots are ignored completely (anti-loop).
 		return
 	}
 
@@ -177,17 +195,37 @@ func (c *Coordinator) handleAgentMessage(m IncomingMessage, agent, text, lower s
 	case isReviewer && strings.HasPrefix(lower, "!alih "):
 		c.cmdAlih(m, text)
 
-	case isReviewer && strings.HasPrefix(text, "<@"):
-		// Direct delegation by reviewer: "@budi <deskripsi>"
+	case isReviewer && (strings.HasPrefix(text, "<@") || strings.HasPrefix(lower, "[parent:") || strings.HasPrefix(lower, "parent:") || c.startsWithWorkerName(text)):
+		// Delegasi langsung oleh mandor/reviewer (Freiren) ke budi/claude.
 		c.cmdReviewerDelegation(m, text)
+
+	default:
+		// Capture latest non-protocol draft posted by the agent so when they send "SELESAI <id>",
+		// Satpam automatically attaches HasilKerja into SQLite for Reviewer / Proposer via /task/{id}!
+		if text != "" {
+			c.draftMu.Lock()
+			c.drafts[agent] = text
+			c.draftMu.Unlock()
+		}
 	}
 }
 
 // ---------- Human Command & Smart Routing Handling ----------
 
 func (c *Coordinator) handleHumanMessage(ctx context.Context, m IncomingMessage, text, lower string) {
-	// Public read-only commands:
 	switch {
+	case lower == "!help" || lower == "!bantuan":
+		c.cmdHelp(m.ChannelID)
+		return
+
+	case lower == "!summary" || lower == "!ringkas" || lower == "!kerjaan":
+		c.cmdSummary(m.ChannelID)
+		return
+
+	case strings.HasPrefix(lower, "!detail "):
+		c.cmdDetail(m.ChannelID, text)
+		return
+
 	case lower == "!ping":
 		llmMode := "fallback rule-based"
 		if c.cfg.GeminiAPIKey != "" {
@@ -213,7 +251,6 @@ func (c *Coordinator) handleHumanMessage(ctx context.Context, m IncomingMessage,
 		return
 	}
 
-	// Owner-only commands & task creation:
 	isOwner := c.cfg.OwnerID == "" || m.AuthorID == c.cfg.OwnerID
 	if !isOwner {
 		if strings.HasPrefix(lower, "!") {
@@ -248,15 +285,17 @@ func (c *Coordinator) handleHumanMessage(ctx context.Context, m IncomingMessage,
 	case lower == "!arsip" || strings.HasPrefix(lower, "!arsip "):
 		c.cmdArsip(m.ChannelID, text)
 		return
-	}
 
-	// Don't pass unknown "!xxx" typos to LLM.
-	if strings.HasPrefix(lower, "!") && !strings.HasPrefix(lower, "!tugas") {
-		c.msg.Send(m.ChannelID, "Perintah tidak dikenal. Gunakan: `!tugas`, `!status`, `!workload`, `!rekap`, `!evaluasi`, `!batal <id|semua>`, `!selesaikan <id>`, `!alih <id> @agent`, `!arsip`, `!ping`.")
+	case lower == "!jadwal" || strings.HasPrefix(lower, "!jadwal "):
+		c.cmdJadwal(m.ChannelID, text)
 		return
 	}
 
-	// Route via Hybrid Smart Router (handles "!tugas ...", "@Claude ... @Budi ...", "budi ...", "stop semua tugas...", or free-form Gemini routing).
+	if strings.HasPrefix(lower, "!") && !strings.HasPrefix(lower, "!tugas") {
+		c.msg.Send(m.ChannelID, "Perintah tidak dikenal. Ketik `!help` untuk melihat daftar perintah.")
+		return
+	}
+
 	workloads, _ := c.st.GetWorkloads(c.cfg.SortedAgents(), c.cfg.Reviewer, c.cfg.MaxLoadPerAgent)
 	explicit := strings.HasPrefix(lower, "!tugas")
 	dec := c.rt.RouteOwnerMessage(ctx, text, c.msg.BotUserID(), workloads, explicit)
@@ -266,15 +305,34 @@ func (c *Coordinator) handleHumanMessage(ctx context.Context, m IncomingMessage,
 		c.execStopAll(m.ChannelID, "perintah natural owner")
 
 	case router.IntentStatus:
-		c.cmdStatus(m.ChannelID)
+		// "cek freiren" -> show only that agent's recap instead of the full task list.
+		if ag := c.extractTargetAgent(text); ag != "" {
+			c.cmdRekap(m.ChannelID, "!rekap "+ag)
+		} else {
+			c.cmdStatus(m.ChannelID)
+		}
 
 	case router.IntentWorkload:
 		c.cmdWorkload(m.ChannelID)
 
 	case router.IntentAssign:
+		// Opsi 2c: Jika mandor (Freiren) terdeteksi offline, tahan & kabari Bos untuk keputusan.
+		for _, w := range workloads {
+			if w.Agent == c.cfg.Reviewer && w.IsOffline {
+				c.msg.Send(m.ChannelID, fmt.Sprintf(
+					"⚠️ Mandor <@%s> sedang **offline** (hook tidak merespons). Tugas belum diteruskan:\n> %s\nNyalakan hook `%s` lalu kirim ulang, atau delegasikan manual.",
+					c.cfg.AgentIDs[c.cfg.Reviewer], dec.Tasks[0].Description, c.cfg.Reviewer))
+				return
+			}
+		}
 		srcURL := MessageURL(m.GuildID, m.ChannelID, m.ID)
 		for _, item := range dec.Tasks {
-			c.createApprovedTask(m.ChannelID, item.Agent, "owner", "", 0, item.Description, srcURL, item.Via)
+			desc := item.Description
+			if item.Original != "" && !strings.EqualFold(strings.TrimSpace(item.Original), strings.TrimSpace(item.Description)) {
+				desc = fmt.Sprintf("%s\n[Pesan asli Bos]: %s", item.Description, item.Original)
+			}
+			fullDesc := enrichDescription(desc, m)
+			c.createMandorTask(m.ChannelID, item.Agent, fullDesc, item.Description, srcURL, item.Via)
 		}
 
 	default:
@@ -284,51 +342,191 @@ func (c *Coordinator) handleHumanMessage(ctx context.Context, m IncomingMessage,
 	}
 }
 
+func enrichDescription(desc string, m IncomingMessage) string {
+	var b strings.Builder
+	b.WriteString(strings.TrimSpace(desc))
+	if m.ReplyContent != "" {
+		b.WriteString("\n[Konteks pesan yang di-reply]: ")
+		b.WriteString(store.TruncateRunes(m.ReplyContent, 300))
+	}
+	if len(m.AttachmentURLs) > 0 {
+		b.WriteString("\n[Lampiran]: ")
+		b.WriteString(strings.Join(m.AttachmentURLs, " , "))
+	}
+	return b.String()
+}
+
 // ---------- Task Lifecycle Actions ----------
 
+func (c *Coordinator) isAgentAtMaxLoad(agent string) bool {
+	if agent == c.cfg.Reviewer {
+		return false
+	}
+	wls, err := c.st.GetWorkloads(c.cfg.SortedAgents(), c.cfg.Reviewer, c.cfg.MaxLoadPerAgent)
+	if err != nil {
+		return false
+	}
+	for _, w := range wls {
+		if w.Agent == agent {
+			return w.ActiveTasks >= c.cfg.MaxLoadPerAgent
+		}
+	}
+	return false
+}
+
 func (c *Coordinator) createApprovedTask(originChan, agent, proposer, parentID string, depth int, desc, srcURL, via string) {
+	queued := c.isAgentAtMaxLoad(agent)
+	initStatus := store.StatusDitugaskan
+	trigAgent := agent
+	trigType := store.TrigTugas
+	evName := "dibuat"
+	if queued {
+		initStatus = store.StatusAntrean
+		trigAgent = ""
+		trigType = ""
+		evName = "masuk_antrean"
+	}
+
 	t, _, err := c.st.CreateTask(store.Task{
 		Agent:            agent,
 		Proposer:         proposer,
 		ParentID:         parentID,
 		Depth:            depth,
 		Deskripsi:        desc,
-		Status:           store.StatusDitugaskan,
+		Status:           initStatus,
 		ChannelID:        originChan,
 		SourceMessageURL: srcURL,
-	}, agent, store.TrigTugas, "dibuat")
+	}, trigAgent, trigType, evName)
 	if err != nil {
 		log.Printf("gagal buat tugas: %v", err)
 		return
 	}
 
 	viaInfo := ""
-	if via == "gemini" || via == "fallback_workload" {
-		viaInfo = fmt.Sprintf(" *(dipilih otomatis: %s)*", via)
+	if via != "" && via != "deterministic" {
+		viaInfo = fmt.Sprintf(" *(via: %s)*", via)
 	}
+	if queued {
+		c.msg.Send(originChan, fmt.Sprintf(
+			"⏳ **TUGAS `%s`** masuk **ANTREAN** untuk <@%s>%s *(kapasitas sedang penuh %d/%d — otomatis dikirim begitu slot kosong)*:\n%s",
+			t.ID, c.cfg.AgentIDs[agent], viaInfo, c.cfg.MaxLoadPerAgent, c.cfg.MaxLoadPerAgent, desc))
+		return
+	}
+
 	kerjaLabel := "#room-agent"
 	if c.cfg.RoomChan != "" {
 		kerjaLabel = "<#" + c.cfg.RoomChan + ">"
 	}
-
 	c.msg.Send(originChan, fmt.Sprintf(
 		"📋 **TUGAS `%s`** untuk <@%s>%s\n%s\nSetor draf di %s, lalu lapor: `SELESAI %s`",
 		t.ID, c.cfg.AgentIDs[agent], viaInfo, desc, kerjaLabel, t.ID))
 }
 
+// DispatchQueue checks if any queued tasks can now be dispatched to free workers and announces them.
+func (c *Coordinator) DispatchQueue() {
+	dispatched, err := c.st.DequeueAvailableTasks(c.cfg.WorkerAgents(), c.cfg.SortedAgents(), c.cfg.Reviewer, c.cfg.MaxLoadPerAgent)
+	if err != nil || len(dispatched) == 0 {
+		return
+	}
+	kerjaLabel := "#room-agent"
+	if c.cfg.RoomChan != "" {
+		kerjaLabel = "<#" + c.cfg.RoomChan + ">"
+	}
+	for _, t := range dispatched {
+		c.msg.Send(c.workChannel(t.ChannelID), fmt.Sprintf(
+			"🚀 **TUGAS `%s`** keluar dari antrean → sekarang dikerjakan <@%s>:\n%s\nSetor draf di %s, lalu lapor `SELESAI %s`.",
+			t.ID, c.cfg.AgentIDs[t.Agent], t.Deskripsi, kerjaLabel, t.ID))
+	}
+}
+
+func (c *Coordinator) createMandorTask(originChan, mandor, fullDesc, briefShown, srcURL, via string) {
+	t, _, err := c.st.CreateTask(store.Task{
+		Agent:            mandor,
+		Proposer:         "owner",
+		ParentID:         "",
+		Depth:            0,
+		Deskripsi:        fullDesc,
+		Status:           store.StatusDitugaskan,
+		ChannelID:        originChan,
+		SourceMessageURL: srcURL,
+	}, mandor, store.TrigTugas, "dibuat")
+	if err != nil {
+		log.Printf("gagal buat tugas mandor: %v", err)
+		return
+	}
+
+	roomChan := c.workChannel(originChan)
+	wlSummary := c.inlineWorkloadSummary(mandor)
+	viaNote := ""
+	if via == "mandor_gemini" {
+		viaNote = " *(dirapikan Gemini)*"
+	}
+
+	// Tampilkan brief hasil koreksi Gemini di #room-agent sesuai keputusan #4.
+	c.msg.Send(roomChan, fmt.Sprintf(
+		"📋 **BRIEF MANDOR `%s`** untuk <@%s>%s:\n%s\n📊 *Workload pekerja:* %s\nBagi ke pekerja dengan `@budi <tugas>` / `@claude <tugas>`, lalu tutup brief dengan `SELESAI %s`.",
+		t.ID, c.cfg.AgentIDs[mandor], viaNote, briefShown, wlSummary, t.ID))
+
+	// Respons cepat ke Bos bila chat berasal dari kanal selain #room-agent (misal #general).
+	if originChan != "" && originChan != roomChan {
+		c.msg.Send(originChan, fmt.Sprintf(
+			"🫡 Siap bos, diteruskan ke mandor <@%s> (`%s`):\n> %s",
+			c.cfg.AgentIDs[mandor], t.ID, briefShown))
+	}
+}
+
 func (c *Coordinator) cmdReviewerDelegation(m IncomingMessage, text string) {
-	workloads, _ := c.st.GetWorkloads(c.cfg.SortedAgents(), c.cfg.Reviewer, c.cfg.MaxLoadPerAgent)
-	dec := c.rt.RouteOwnerMessage(context.Background(), text, c.msg.BotUserID(), workloads, false)
-	if dec.Intent != router.IntentAssign {
+	parentID := ""
+	depth := 1
+	cleanText := text
+	if match := reParentTag.FindStringSubmatch(cleanText); len(match) >= 2 {
+		parentID = strings.ToUpper(match[1])
+		cleanText = strings.TrimSpace(reParentTag.ReplaceAllString(cleanText, ""))
+		if pt, err := c.st.GetTask(parentID); err == nil && pt != nil {
+			depth = pt.Depth + 1
+		}
+	}
+
+	assignments := c.rt.ParseMandorDelegations(cleanText)
+	if len(assignments) == 0 {
 		return
 	}
 	srcURL := MessageURL(m.GuildID, m.ChannelID, m.ID)
-	for _, item := range dec.Tasks {
+	for _, item := range assignments {
 		if item.Agent == c.cfg.Reviewer {
-			continue // Reviewer cannot self-delegate into a loop.
+			continue
 		}
-		c.createApprovedTask(c.workChannel(m.ChannelID), item.Agent, c.cfg.Reviewer, "", 1, item.Description, srcURL, "delegasi_reviewer")
+		c.createApprovedTask(c.workChannel(m.ChannelID), item.Agent, c.cfg.Reviewer, parentID, depth, enrichDescription(item.Description, m), srcURL, "delegasi_mandor")
 	}
+
+	// Fitur #3: Auto-tutup tugas mandor induk begitu Freiren mendelegasikan dengan [parent:<ID>],
+	// agar tidak perlu mengetik SELESAI <ID> terpisah dan tidak terkena reminder.
+	if parentID != "" {
+		_, _, _ = c.st.Transition(parentID,
+			func(t *store.Task) bool {
+				return t.Agent == c.cfg.Reviewer &&
+					(t.Status == store.StatusDitugaskan || t.Status == store.StatusRevisi || t.Status == store.StatusTerkendala)
+			},
+			func(t *store.Task) store.MutationEffect {
+				t.Status = store.StatusSelesai
+				t.SelesaiPada = time.Now()
+				t.JumlahPengingat = 0
+				t.Kendala = ""
+				return store.MutationEffect{
+					EventName:  "mandor_auto_tutup",
+					EventAgent: c.cfg.Reviewer,
+				}
+			})
+	}
+}
+
+func (c *Coordinator) startsWithWorkerName(text string) bool {
+	fields := strings.Fields(text)
+	if len(fields) == 0 {
+		return false
+	}
+	ag, ok := c.cfg.ResolveAgent(fields[0])
+	return ok && ag != c.cfg.Reviewer
 }
 
 func (c *Coordinator) cmdUsul(m IncomingMessage, proposer, text string) {
@@ -359,14 +557,12 @@ func (c *Coordinator) cmdUsul(m IncomingMessage, proposer, text string) {
 		return
 	}
 
-	// Parse target agent ("AUTO" or "@claude" or "claude") and description.
 	fields := strings.Fields(body)
 	if len(fields) < 2 {
 		return
 	}
 
-	var target string
-	var desc string
+	var target, desc string
 	first := fields[0]
 	if strings.EqualFold(first, "auto") {
 		desc = strings.TrimSpace(strings.Join(fields[1:], " "))
@@ -422,18 +618,34 @@ func (c *Coordinator) cmdAccUsul(m IncomingMessage, text string) {
 		}
 	}
 
+	wls, _ := c.st.GetWorkloads(c.cfg.SortedAgents(), c.cfg.Reviewer, c.cfg.MaxLoadPerAgent)
+	atMaxLoad := map[string]bool{}
+	for _, w := range wls {
+		if !w.IsReviewer && w.ActiveTasks >= c.cfg.MaxLoadPerAgent {
+			atMaxLoad[w.Agent] = true
+		}
+	}
+
+	queued := false
 	t, ok, _ := c.st.Transition(id,
 		func(t *store.Task) bool { return t.Status == store.StatusMenungguIzin },
 		func(t *store.Task) store.MutationEffect {
 			if overrideAgent != "" && overrideAgent != t.Proposer {
 				t.Agent = overrideAgent
 			}
-			t.Status = store.StatusDitugaskan
 			t.JumlahPengingat = 0
+			if atMaxLoad[t.Agent] {
+				queued = true
+				t.Status = store.StatusAntrean
+				return store.MutationEffect{
+					EventName:   "usul_acc_antrean",
+					EventAgent:  c.cfg.Reviewer,
+					EventDetail: "target=" + t.Agent,
+				}
+			}
+			t.Status = store.StatusDitugaskan
 			return store.MutationEffect{
-				Triggers: []struct {
-					Agent, Tipe, TaskID, Detail string
-				}{
+				Triggers: []struct{ Agent, Tipe, TaskID, Detail string }{
 					{Agent: t.Agent, Tipe: store.TrigTugas, TaskID: t.ID},
 				},
 				EventName:   "usul_disetujui",
@@ -442,6 +654,13 @@ func (c *Coordinator) cmdAccUsul(m IncomingMessage, text string) {
 			}
 		})
 	if !ok {
+		return
+	}
+
+	if queued {
+		c.msg.Send(c.workChannel(t.ChannelID), fmt.Sprintf(
+			"⏳ **USUL `%s` DI-ACC** oleh <@%s> → masuk **ANTREAN** <@%s> *(sedang penuh, akan jalan otomatis saat slot kosong)*.",
+			t.ID, c.cfg.AgentIDs[c.cfg.Reviewer], c.cfg.AgentIDs[t.Agent]))
 		return
 	}
 
@@ -489,7 +708,52 @@ func (c *Coordinator) cmdTolakUsul(m IncomingMessage, text string) {
 
 func (c *Coordinator) cmdSelesai(m IncomingMessage, agent, text string) {
 	id := strings.ToUpper(reTaskID.FindString(text))
+	if id == "" {
+		return
+	}
 	resURL := MessageURL(m.GuildID, m.ChannelID, m.ID)
+
+	// Extract inline draft if agent wrote "SELESAI <ID>\n<isi hasil>" or use buffered draft from #room-agent.
+	inlineResult := strings.TrimSpace(strings.TrimLeft(text[strings.Index(strings.ToUpper(text), id)+len(id):], ":-— \n\r"))
+	c.draftMu.Lock()
+	cachedDraft := c.drafts[agent]
+	delete(c.drafts, agent)
+	c.draftMu.Unlock()
+
+	// Jika mandor/reviewer sendiri yang melapor SELESAI untuk tugas mandornya, langsung tutup selesai
+	// agar tidak terjadi loop review diri sendiri.
+	if agent == c.cfg.Reviewer {
+		t, ok, _ := c.st.Transition(id,
+			func(t *store.Task) bool {
+				return t.Agent == agent &&
+					(t.Status == store.StatusDitugaskan || t.Status == store.StatusRevisi || t.Status == store.StatusTerkendala)
+			},
+			func(t *store.Task) store.MutationEffect {
+				t.Status = store.StatusSelesai
+				t.SelesaiPada = time.Now()
+				t.JumlahPengingat = 0
+				t.Kendala = ""
+				if resURL != "" {
+					t.ResultMessageURL = resURL
+				}
+				if inlineResult != "" {
+					t.HasilKerja = inlineResult
+				} else if t.HasilKerja == "" && cachedDraft != "" {
+					t.HasilKerja = cachedDraft
+				}
+				return store.MutationEffect{
+					EventName:  "mandor_selesai",
+					EventAgent: agent,
+				}
+			})
+		if !ok {
+			return
+		}
+		c.msg.Send(c.workChannel(t.ChannelID), fmt.Sprintf(
+			"✅ Tugas mandor **`%s`** ditutup oleh <@%s>.",
+			t.ID, c.cfg.AgentIDs[agent]))
+		return
+	}
 
 	t, ok, _ := c.st.Transition(id,
 		func(t *store.Task) bool {
@@ -502,6 +766,11 @@ func (c *Coordinator) cmdSelesai(m IncomingMessage, agent, text string) {
 			t.Kendala = ""
 			if resURL != "" {
 				t.ResultMessageURL = resURL
+			}
+			if inlineResult != "" {
+				t.HasilKerja = inlineResult
+			} else if t.HasilKerja == "" && cachedDraft != "" {
+				t.HasilKerja = cachedDraft
 			}
 			return store.MutationEffect{
 				Triggers: []struct{ Agent, Tipe, TaskID, Detail string }{
@@ -516,22 +785,32 @@ func (c *Coordinator) cmdSelesai(m IncomingMessage, agent, text string) {
 	}
 
 	c.msg.Send(c.workChannel(t.ChannelID), fmt.Sprintf(
-		"🔎 **`%s`** selesai dikerjakan <@%s>. <@%s> silakan review → balas `LOLOS %s` (dan setor ringkasan bersih di #review) atau `REVISI %s <catatan>`.",
+		"🔎 **`%s`** selesai dikerjakan <@%s>. <@%s> silakan review → balas `LOLOS %s` (boleh sertakan baris ringkasan di bawahnya untuk otomatis diteruskan bersih ke #review) atau `REVISI %s <catatan>`.",
 		t.ID, c.cfg.AgentIDs[agent], c.cfg.AgentIDs[c.cfg.Reviewer], t.ID, t.ID))
+
+	// Worker freed an active execution slot -> dispatch queued work if waiting!
+	c.DispatchQueue()
 }
 
 func (c *Coordinator) cmdLolos(m IncomingMessage, text string) {
 	id := strings.ToUpper(reTaskID.FindString(text))
+	if id == "" {
+		return
+	}
+	summaryForReview := strings.TrimSpace(strings.TrimLeft(text[strings.Index(strings.ToUpper(text), id)+len(id):], ":|-— \n\r"))
+
 	t, ok, _ := c.st.Transition(id,
 		func(t *store.Task) bool { return t.Status == store.StatusMenungguReview },
 		func(t *store.Task) store.MutationEffect {
 			t.Status = store.StatusSelesai
 			t.SelesaiPada = time.Now()
 			t.JumlahPengingat = 0
+			if summaryForReview != "" {
+				t.HasilKerja = summaryForReview
+			}
 			trigs := []struct{ Agent, Tipe, TaskID, Detail string }{
 				{Agent: t.Agent, Tipe: store.TrigLolos, TaskID: t.ID},
 			}
-			// Callback to proposing worker agent if this was an inter-agent delegated task!
 			if _, isAgent := c.cfg.AgentIDs[t.Proposer]; isAgent && t.Proposer != t.Agent && t.Proposer != c.cfg.Reviewer {
 				trigs = append(trigs, struct{ Agent, Tipe, TaskID, Detail string }{
 					Agent: t.Proposer, Tipe: store.TrigSubtugasBeres, TaskID: t.ID, Detail: t.ParentID,
@@ -548,13 +827,23 @@ func (c *Coordinator) cmdLolos(m IncomingMessage, text string) {
 		return
 	}
 
+	// Auto-forward clean deliverable to #review if Reviewer attached summary text!
+	forwardedNote := ""
+	if summaryForReview != "" && c.cfg.ReviewChan != "" {
+		cleanCard := FormatCleanDeliverable(t.ID, "", summaryForReview, nil)
+		c.msg.Send(c.cfg.ReviewChan, cleanCard)
+		forwardedNote = " Ringkasan bersih telah diteruskan ke <#" + c.cfg.ReviewChan + ">."
+	}
+
 	extra := ""
 	if _, isAgent := c.cfg.AgentIDs[t.Proposer]; isAgent && t.Proposer != t.Agent && t.Proposer != c.cfg.Reviewer {
 		extra = fmt.Sprintf(" (<@%s> diberitahu hasilnya sudah siap.)", c.cfg.AgentIDs[t.Proposer])
 	}
 	c.msg.Send(c.workChannel(t.ChannelID), fmt.Sprintf(
-		"✅ **`%s` LOLOS.** Kerja bagus <@%s>. Tugas ditutup.%s",
-		t.ID, c.cfg.AgentIDs[t.Agent], extra))
+		"✅ **`%s` LOLOS.** Kerja bagus <@%s>. Tugas ditutup.%s%s",
+		t.ID, c.cfg.AgentIDs[t.Agent], forwardedNote, extra))
+
+	c.DispatchQueue()
 }
 
 func (c *Coordinator) cmdRevisi(m IncomingMessage, text string) {
@@ -631,7 +920,6 @@ func (c *Coordinator) cmdKendala(m IncomingMessage, agent, text string) {
 
 	t, ok, _ := c.st.Transition(id,
 		func(t *store.Task) bool {
-			// Accept kendala report from task owner or reviewer while task is active — stops reminder loop immediately!
 			if t.Status == store.StatusTerkendala || t.Status == store.StatusSelesai ||
 				t.Status == store.StatusDibatalkan || t.Status == store.StatusDitolak {
 				return false
@@ -659,9 +947,84 @@ func (c *Coordinator) cmdKendala(m IncomingMessage, agent, text string) {
 	c.msg.Send(c.workChannel(t.ChannelID), fmt.Sprintf(
 		"🛑 **`%s` TERKENDALA** (laporan <@%s>, pengingat otomatis dihentikan):%s\n%s\nGunakan `!alih %s @agent`, `!batal %s`, atau `!selesaikan %s`.",
 		t.ID, c.cfg.AgentIDs[agent], ownerTag, reason, t.ID, t.ID, t.ID))
+
+	c.DispatchQueue()
 }
 
-// ---------- Admin & Reporting Commands ----------
+// ---------- Admin, Schedules & Reporting Commands ----------
+
+func (c *Coordinator) cmdJadwal(channelID, text string) {
+	rest := strings.TrimSpace(text[len("!jadwal"):])
+	lowerRest := strings.ToLower(rest)
+
+	if rest == "" || lowerRest == "list" {
+		list, err := c.st.ListSchedules()
+		if err != nil || len(list) == 0 {
+			c.msg.Send(channelID, "Belum ada jadwal rutin harian. Tambah dengan: `!jadwal tambah 07:00 [agent] <deskripsi tugas>`")
+			return
+		}
+		var lines []string
+		for _, sc := range list {
+			ag := "auto (Gemini/workload)"
+			if sc.TargetAgent != "" {
+				ag = "<@" + c.cfg.AgentIDs[sc.TargetAgent] + ">"
+			}
+			lines = append(lines, fmt.Sprintf("- **#%d** pukul **`%s`** → %s: %s", sc.ID, sc.JamMenit, ag, sc.Deskripsi))
+		}
+		c.msg.Send(channelID, ClampLines("🗓️ **Jadwal Tugas Rutin Harian**", lines, ""))
+		return
+	}
+
+	if strings.HasPrefix(lowerRest, "hapus ") {
+		idStr := strings.TrimSpace(rest[len("hapus "):])
+		n, err := strconv.Atoi(idStr)
+		if err != nil {
+			c.msg.Send(channelID, "Format: `!jadwal hapus <angka_id>`")
+			return
+		}
+		deleted, _ := c.st.DeleteSchedule(n)
+		if !deleted {
+			c.msg.Send(channelID, fmt.Sprintf("Jadwal #%d tidak ditemukan.", n))
+			return
+		}
+		c.msg.Send(channelID, fmt.Sprintf("🗑️ Jadwal rutin **#%d** dihapus.", n))
+		return
+	}
+
+	if strings.HasPrefix(lowerRest, "tambah ") {
+		rest = strings.TrimSpace(rest[len("tambah "):])
+	}
+	fields := strings.Fields(rest)
+	if len(fields) < 2 || !reJamMenit.MatchString(fields[0]) {
+		c.msg.Send(channelID, "Format: `!jadwal tambah HH:MM [nama_agent] <deskripsi>` — contoh: `!jadwal tambah 07:00 budi ringkas BTC & IHSG pagi ini`")
+		return
+	}
+	hhmm := fields[0]
+	targetAgent := ""
+	descStart := 1
+	if len(fields) >= 3 {
+		if resolved, ok := c.cfg.ResolveAgent(fields[1]); ok {
+			targetAgent = resolved
+			descStart = 2
+		}
+	}
+	desc := strings.TrimSpace(strings.Join(fields[descStart:], " "))
+	if desc == "" {
+		c.msg.Send(channelID, "Deskripsi tugas terjadwal tidak boleh kosong.")
+		return
+	}
+
+	sc, err := c.st.AddSchedule(hhmm, targetAgent, desc, channelID)
+	if err != nil {
+		c.msg.Send(channelID, "Gagal menyimpan jadwal.")
+		return
+	}
+	agLabel := "auto-route (Gemini/workload)"
+	if targetAgent != "" {
+		agLabel = "<@" + c.cfg.AgentIDs[targetAgent] + ">"
+	}
+	c.msg.Send(channelID, fmt.Sprintf("🗓️ **Jadwal #%d tersimpan**: setiap hari pukul **`%s`** untuk %s → %s", sc.ID, sc.JamMenit, agLabel, sc.Deskripsi))
+}
 
 func (c *Coordinator) execStopAll(channelID, reason string) {
 	cancelled, err := c.st.CancelAllActive(reason)
@@ -679,7 +1042,7 @@ func (c *Coordinator) execStopAll(channelID, reason string) {
 		ids = append(ids, "`"+t.ID+"`")
 	}
 	c.msg.Send(channelID, fmt.Sprintf(
-		"🛑 **%d tugas aktif dihentikan** & semua pengingat dimatikan (%s):\n%s",
+		"🛑 **%d tugas aktif/antrean dihentikan** & semua pengingat dimatikan (%s):\n%s",
 		len(cancelled), reason, strings.Join(ids, ", ")))
 }
 
@@ -712,6 +1075,7 @@ func (c *Coordinator) cmdBatal(channelID, text string) {
 		return
 	}
 	c.msg.Send(channelID, fmt.Sprintf("🗑️ **`%s`** (<@%s>) telah dibatalkan: %s", t.ID, c.cfg.AgentIDs[t.Agent], reason))
+	c.DispatchQueue()
 }
 
 func (c *Coordinator) cmdSelesaikan(channelID, text string) {
@@ -747,6 +1111,7 @@ func (c *Coordinator) cmdSelesaikan(channelID, text string) {
 		return
 	}
 	c.msg.Send(channelID, fmt.Sprintf("✅ **`%s`** ditutup selesai oleh keputusan owner (%s).", t.ID, note))
+	c.DispatchQueue()
 }
 
 func (c *Coordinator) cmdAlih(m IncomingMessage, text string) {
@@ -796,6 +1161,7 @@ func (c *Coordinator) cmdAlih(m IncomingMessage, text string) {
 	c.msg.Send(m.ChannelID, fmt.Sprintf(
 		"🔀 **`%s`** dialihkan dari <@%s> ke <@%s>.\n%s\nLapor `SELESAI %s` bila beres.",
 		t.ID, c.cfg.AgentIDs[oldAgent], c.cfg.AgentIDs[newAgent], t.Deskripsi, t.ID))
+	c.DispatchQueue()
 }
 
 func (c *Coordinator) cmdArsip(channelID, text string) {
@@ -823,12 +1189,15 @@ func (c *Coordinator) cmdWorkload(channelID string) {
 	var lines []string
 	for _, w := range wls {
 		role := "pekerja"
-		extra := ""
+		extra := fmt.Sprintf(" · hook `%s`", w.OnlineStatus)
+		if w.QueuedTasks > 0 {
+			extra += fmt.Sprintf(" · antrean %d", w.QueuedTasks)
+		}
 		if w.IsReviewer {
 			role = "reviewer"
-			extra = fmt.Sprintf(" · antrean review %d · antrean ACC %d", w.WaitingReview, w.PendingProposals)
+			extra += fmt.Sprintf(" · antrean review %d · antrean ACC %d", w.WaitingReview, w.PendingProposals)
 		} else if w.WaitingReview > 0 {
-			extra = fmt.Sprintf(" · menunggu review %d", w.WaitingReview)
+			extra += fmt.Sprintf(" · menunggu review %d", w.WaitingReview)
 		}
 		if w.BlockedTasks > 0 {
 			extra += fmt.Sprintf(" · terkendala %d", w.BlockedTasks)
@@ -836,7 +1205,79 @@ func (c *Coordinator) cmdWorkload(channelID string) {
 		lines = append(lines, fmt.Sprintf("%s <@%s> *(%s)* — aktif **%d/%d** (%s)%s",
 			w.Indicator, c.cfg.AgentIDs[w.Agent], role, w.ActiveTasks, w.MaxLoad, w.StatusLabel, extra))
 	}
-	c.msg.Send(channelID, ClampLines(fmt.Sprintf("⚖️ **Workload Agent %s**", c.cfg.ServerName), lines, ""))
+	c.msg.Send(channelID, ClampLines(fmt.Sprintf("⚖️ **Workload & Status Hook Agent %s**", c.cfg.ServerName), lines, ""))
+}
+
+func (c *Coordinator) cmdHelp(channelID string) {
+	msg := fmt.Sprintf(`📖 **Daftar Perintah Muse Router (%s)**
+**Penugasan & Ringkasan:**
+- Chat bebas / sebut nama agent (mis. `+"`fre suruh budi cek btc`"+` atau `+"`!tugas ...`"+`) → dirapikan ke mandor <@%s>
+- `+"`!summary`"+` / `+"`!kerjaan`"+` — list ringkas semua yang **sedang dikerjakan** saat ini
+- `+"`!status`"+` — daftar semua tugas aktif/selesai yang belum diarsipkan
+- `+"`!detail <ID>`"+` — lihat deskripsi lengkap, catatan revisi, kendala, & hasil kerja
+- `+"`!workload`"+` — cek status `+"`online/offline`"+` hook & beban tiap agent
+- `+"`!rekap [@agent]`"+` & `+"`!evaluasi [@agent]`"+` — metrik & aktivitas terakhir
+
+**Kontrol Owner & Jadwal:**
+- `+"`!stop`"+` / `+"`!batal semua`"+` — hentikan seluruh tugas aktif & matikan reminder
+- `+"`!batal <ID> [alasan]`"+` | `+"`!selesaikan <ID>`"+` | `+"`!alih <ID> @agent`"+` | `+"`!arsip [hari]`"+`
+- `+"`!jadwal tambah HH:MM [agent] <tugas>`"+` | `+"`!jadwal list`"+` | `+"`!jadwal hapus <no>`"+`
+- `+"`!ping`"+` — cek koneksi bot & mode Gemini`, c.cfg.ServerName, c.cfg.AgentIDs[c.cfg.Reviewer])
+	c.msg.Send(channelID, msg)
+}
+
+func (c *Coordinator) cmdSummary(channelID string) {
+	tasks, err := c.st.ListTasks(false)
+	if err != nil {
+		c.msg.Send(channelID, "Gagal membaca daftar tugas.")
+		return
+	}
+	var lines []string
+	for _, t := range tasks {
+		switch t.Status {
+		case store.StatusDitugaskan, store.StatusRevisi, store.StatusAntrean,
+			store.StatusMenungguReview, store.StatusMenungguIzin, store.StatusTerkendala:
+			firstLine := strings.Split(strings.TrimSpace(t.Deskripsi), "\n")[0]
+			lines = append(lines, fmt.Sprintf("- **`%s`** <@%s> [`%s`] — %s",
+				t.ID, c.cfg.AgentIDs[t.Agent], t.Status, store.TruncateRunes(firstLine, 70)))
+		}
+	}
+	if len(lines) == 0 {
+		c.msg.Send(channelID, fmt.Sprintf("Tidak ada pekerjaan yang sedang berjalan saat ini. %s tenang. 🫡", c.cfg.ServerName))
+		return
+	}
+	c.msg.Send(channelID, ClampLines(fmt.Sprintf("📝 **Yang Sedang Dikerjakan (%d tugas)**", len(lines)), lines, ""))
+}
+
+func (c *Coordinator) cmdDetail(channelID, text string) {
+	id := strings.ToUpper(reTaskID.FindString(text))
+	if id == "" {
+		c.msg.Send(channelID, "Format: `!detail <ID_TUGAS>`")
+		return
+	}
+	t, err := c.st.GetTask(id)
+	if err != nil || t == nil {
+		c.msg.Send(channelID, fmt.Sprintf("Tugas `%s` tidak ditemukan.", id))
+		return
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "🔍 **Detail `%s`**\n", t.ID)
+	fmt.Fprintf(&b, "- **Agent:** <@%s> *(pengusul: %s)*\n", c.cfg.AgentIDs[t.Agent], t.Proposer)
+	fmt.Fprintf(&b, "- **Status:** `%s` (revisi %d/%d, pengingat %d/%d)\n", t.Status, t.Putaran, c.cfg.MaxRevisionRounds, t.JumlahPengingat, c.cfg.MaxReminders)
+	if t.ParentID != "" {
+		fmt.Fprintf(&b, "- **Induk:** `%s`\n", t.ParentID)
+	}
+	fmt.Fprintf(&b, "- **Deskripsi:** %s\n", store.TruncateRunes(t.Deskripsi, 450))
+	if t.Kendala != "" {
+		fmt.Fprintf(&b, "- **Kendala:** %s\n", t.Kendala)
+	}
+	if len(t.Catatan) > 0 {
+		fmt.Fprintf(&b, "- **Catatan:** %s\n", store.TruncateRunes(strings.Join(t.Catatan, " | "), 250))
+	}
+	if t.HasilKerja != "" {
+		fmt.Fprintf(&b, "- **Hasil Tersimpan:** %s\n", store.TruncateRunes(t.HasilKerja, 450))
+	}
+	c.msg.Send(channelID, ClampRaw(b.String(), MaxDiscordChars))
 }
 
 func (c *Coordinator) cmdStatus(channelID string) {
@@ -872,7 +1313,7 @@ func (c *Coordinator) cmdRekap(channelID, text string) {
 
 	var lines []string
 	for _, name := range agents {
-		var berjalan, review, izin, kendala, selesai, eskalasi int
+		var berjalan, antrean, review, izin, kendala, selesai, eskalasi int
 		var aktif []string
 		var semua []string
 		for _, t := range tasks {
@@ -884,6 +1325,8 @@ func (c *Coordinator) cmdRekap(channelID, text string) {
 			case store.StatusDitugaskan, store.StatusRevisi:
 				berjalan++
 				aktif = append(aktif, fmt.Sprintf("`%s` (%s)", t.ID, store.TruncateRunes(t.Deskripsi, 45)))
+			case store.StatusAntrean:
+				antrean++
 			case store.StatusMenungguReview:
 				review++
 				aktif = append(aktif, fmt.Sprintf("`%s` menunggu review", t.ID))
@@ -898,8 +1341,8 @@ func (c *Coordinator) cmdRekap(channelID, text string) {
 				eskalasi++
 			}
 		}
-		lines = append(lines, fmt.Sprintf("\n**<@%s>** — aktif %d · review %d · usul %d · kendala %d · selesai %d · eskalasi %d",
-			c.cfg.AgentIDs[name], berjalan, review, izin, kendala, selesai, eskalasi))
+		lines = append(lines, fmt.Sprintf("\n**<@%s>** — aktif %d · antrean %d · review %d · usul %d · kendala %d · selesai %d · eskalasi %d",
+			c.cfg.AgentIDs[name], berjalan, antrean, review, izin, kendala, selesai, eskalasi))
 		if len(aktif) > 0 {
 			lines = append(lines, "Aktif: "+strings.Join(aktif, ", "))
 		}
@@ -990,7 +1433,7 @@ func (c *Coordinator) cmdEvaluasi(channelID, text string) {
 		"\nAudit lengkap tersimpan di tabel `task_events` (`muse-router.db`)."))
 }
 
-// RunReminderLoop checks idle tasks & review queues periodically and prunes old acked triggers.
+// RunReminderLoop checks idle tasks, daily schedules, and prunes old acked triggers.
 func (c *Coordinator) RunReminderLoop(ctx context.Context) {
 	remTick := time.NewTicker(time.Minute)
 	pruneTick := time.NewTicker(6 * time.Hour)
@@ -1006,8 +1449,29 @@ func (c *Coordinator) RunReminderLoop(ctx context.Context) {
 				log.Printf("auto-prune: %d trigger lama dibersihkan", n)
 			}
 		case <-remTick.C:
+			c.RunScheduleTick(ctx, time.Now())
 			c.RunReminderTick()
 		}
+	}
+}
+
+// RunScheduleTick triggers any recurring daily schedules due at `now`.
+func (c *Coordinator) RunScheduleTick(ctx context.Context, now time.Time) {
+	due, err := c.st.PopDueSchedules(now)
+	if err != nil || len(due) == 0 {
+		return
+	}
+	for _, sc := range due {
+		ch := sc.ChannelID
+		if ch == "" {
+			ch = c.workChannel("")
+		}
+		if sc.TargetAgent == "" || sc.TargetAgent == c.cfg.Reviewer {
+			// Fitur #2: Jadwal tanpa target pekerja masuk lewat Mandor Freiren agar beban seimbang.
+			c.createMandorTask(ch, c.cfg.Reviewer, sc.Deskripsi, sc.Deskripsi, "", "jadwal_rutin")
+			continue
+		}
+		c.createApprovedTask(ch, sc.TargetAgent, "owner", "", 0, sc.Deskripsi, "", "jadwal_rutin")
 	}
 }
 
@@ -1040,7 +1504,6 @@ func (c *Coordinator) RunReminderTick() {
 
 // ---------- Helpers ----------
 
-// workChannel routes all operational chatter to #room-agent so #review remains spotless.
 func (c *Coordinator) workChannel(fallback string) string {
 	if c.cfg.RoomChan != "" {
 		return c.cfg.RoomChan
@@ -1093,8 +1556,8 @@ func (c *Coordinator) inlineWorkloadSummary(exclude string) string {
 		if w.IsReviewer {
 			continue
 		}
-		parts = append(parts, fmt.Sprintf("%s <@%s> (%d/%d)", w.Indicator, c.cfg.AgentIDs[w.Agent], w.ActiveTasks, w.MaxLoad))
-		if w.Agent != exclude && w.ActiveTasks < bestLoad {
+		parts = append(parts, fmt.Sprintf("%s <@%s> (%d/%d, %s)", w.Indicator, c.cfg.AgentIDs[w.Agent], w.ActiveTasks, w.MaxLoad, w.OnlineStatus))
+		if w.Agent != exclude && !w.IsOffline && w.ActiveTasks < bestLoad {
 			bestLoad = w.ActiveTasks
 			bestName = w.Agent
 		}

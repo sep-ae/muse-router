@@ -26,11 +26,11 @@ flowchart TD
 
 ## Fitur Utama v5.0
 
-- **Hybrid Gemini Smart Router + Zero-Downtime Fallback**:
-  - Panggil nama agent langsung tanpa wajib tag `@` (`budi cek market`, `cloude audit kode`), termasuk toleransi salah ketik (`frieren`/`freiren`, `cloude`/`claouder`) dan tag Role Discord.
-  - **Pemecah Multi-Tugas dalam 1 Chat**: `@Claude tugas A @Budi tugas B` otomatis dipecah menjadi 2 tugas terpisah.
-  - **Deteksi Kontrol Natural**: Kalimat seperti *"stop semua tugas agent sekarang"* langsung membatalkan tugas aktif & mematikan pengingat (bukan membuat tugas baru).
-  - Bila pesan tidak menyebut nama agent, **Gemini Flash** memilihkan pekerja terbaik berdasarkan keahlian (`AGENT_SKILLS`) & beban terendah. Jika kuota API sedang *limit*, otomatis *fallback* ke pekerja paling luang.
+- **Alur Mandor (`@freiren`) + Korektor Brief Gemini**:
+  - Semua perintah kerja dari Owner (termasuk yang menyebut `budi`/`claude`, singkatan, atau typo seperti `fre suruh budi dan clod`) dirapikan brief-nya oleh **Gemini** (dengan *fallback* deterministik bila limit) lalu diteruskan ke **Mandor `@freiren`** dan ditampilkan di `#room-agent`.
+  - `@freiren` membaca brief + beban kerja *real-time* seluruh pekerja, lalu membagi atau mengalihkan tugas secara seimbang ke `@budi` dan `@claude`.
+  - Bila `@freiren` sedang *offline* (hook mati), Satpam langsung mengabari Owner di Discord dan menahan tugas.
+  - Perintah kontrol (`!stop`, `stop semua`, `!status`, `!workload`, `cek freiren`) tetap dijawab instan oleh Satpam tanpa membangunkan `@freiren`.
 - **Database SQLite Pure-Go (`modernc.org/sqlite`, Mode WAL)**:
   - Satu file binary tanpa CGO (mudah di-*cross-compile* dari Windows/CI ke `linux/arm64`), tahan mati lampu, awet untuk eMMC/SD Card STB, dan otomatis memigrasikan `state.json` lama (v4.x) saat pertama dijalankan.
 - **Delegasi Antar-Agent Berjenjang + Workload Balancing (`USUL` → `ACC` / `TOLAK`)**:
@@ -41,7 +41,14 @@ flowchart TD
   - Seluruh URL eksternal otomatis dibungkus `<https://...>` + flag Discord `SUPPRESS_EMBEDS` (`flags: 4`) + auto-suppress embed di `#review` sehingga link berita tampil sebagai *bullet list* bersih tanpa kartu gambar raksasa.
 - **Anti-Spam `KENDALA` & Kontrol Penuh Owner**:
   - Laporan `KENDALA <id> <alasan>` langsung menghentikan pengingat berulang (ditambah batas aman `MAX_REMINDERS=3`).
-  - Dilengkapi perintah admin `!stop` / `!batal <id|semua>`, `!selesaikan <id>`, `!alih <id> @agent`, `!workload`, dan `!arsip`.
+  - Dilengkapi perintah admin `!stop` / `!batal <id|semua>`, `!selesaikan <id>`, `!alih <id> @agent`, `!workload`, `!jadwal`, dan `!arsip`.
+- **6 Pengaman Flow Lapangan Tambahan**:
+  - **Penyimpanan `hasil_kerja` di SQLite**: Teks draf agent otomatis tertangkap dari `#room-agent` atau via `POST /agents/{nama}/submit`, sehingga Reviewer/Pengusul langsung mendapat isi hasil lengkap lewat JSON `/task/{id}`.
+  - **Deteksi Hook `ONLINE` vs `OFFLINE` (*Heartbeat*)**: Polling `trigger.json` mencatat detak jantung tiap agent; agent yang hook-nya mati (>2 menit) otomatis ditandai `⚫ offline` dan dilewati oleh Gemini Router.
+  - **Auto-Forward `LOLOS` ke `#review`**: Bila Reviewer menulis ringkasan di bawah `LOLOS <id>`, Satpam otomatis membersihkan link dan mempostingnya ke `#review`.
+  - **Antrean Otomatis (`status: antrean`)**: Saat kapasitas pekerja penuh (`3/3`), tugas baru masuk antrean tunggu dan jalan otomatis begitu slot kosong.
+  - **Konteks Discord *Reply* & Lampiran**: Kutipan pesan yang di-*reply* dan link gambar/file otomatis disertakan ke deskripsi tugas.
+  - **Jadwal Tugas Rutin Harian (`!jadwal`)**: Eksekusi tugas otomatis tiap hari pada jam `HH:MM` yang ditentukan.
 
 ---
 
@@ -52,13 +59,17 @@ flowchart TD
 | `<nama_agent> <tugas>` / `@agent <tugas>` | Owner (+ Reviewer) | Menugaskan langsung (mendukung >1 agent dalam 1 pesan) |
 | `!tugas [<nama>] <deskripsi>` | Owner | Membuat tugas (auto-route via Gemini / workload bila tanpa nama) |
 | `!workload` atau `!beban` | Siapa saja | Menampilkan indikator kapasitas `🟢/🟡/🔴` (`aktif/maks`) tiap agent |
-| `!status` | Siapa saja | Daftar tugas aktif saat ini |
+| `!summary` / `!kerjaan` | Siapa saja | List ringkas seluruh tugas yang **sedang dikerjakan** saat ini |
+| `!status` | Siapa saja | Daftar tugas aktif & selesai yang belum diarsipkan |
+| `!detail <id>` | Siapa saja | Lihat deskripsi lengkap, catatan revisi, kendala, & hasil kerja |
+| `!help` / `!bantuan` | Siapa saja | Menampilkan ringkasan semua perintah Discord |
 | `!rekap [@agent]` | Siapa saja | Ringkasan beban & aktivitas terakhir tiap agent |
 | `!evaluasi [@agent]` | Siapa saja | Statistik performa (% lolos 1x, rata-rata revisi, durasi kerja nyata) |
 | `!stop` atau `!batal semua` | Owner | Menghentikan seluruh tugas aktif & mematikan semua pengingat |
 | `!batal <id> [alasan]` | Owner | Membatalkan satu tugas spesifik |
 | `!selesaikan <id> [catatan]` | Owner | Menutup selesai tugas yang berstatus `eskalasi` / `terkendala` |
 | `!alih <id> @agent_baru` | Owner / Reviewer | Memindahkan tugas ke agent lain |
+| `!jadwal [tambah HH:MM ...\|hapus id]` | Owner | Mengatur tugas rutin harian otomatis (contoh: `!jadwal tambah 07:00 budi ringkas BTC`) |
 | `!arsip [hari]` | Owner | Mengarsipkan tugas selesai/batal dari daftar aktif |
 | `!ping` | Siapa saja | Cek status router, database, dan mode LLM |
 | `USUL [@agent\|AUTO] <tugas>` | Bot Agent Pekerja | Mengajukan sub-tugas ke agent lain (menunggu ACC Reviewer) |
@@ -79,6 +90,7 @@ flowchart TD
 | `GET /agents/workload` | Bearer | Kapasitas *real-time* semua agent & rekomendasi pekerja paling luang |
 | `GET /agents/{nama}/task/{id}` | Bearer Agent | Detail tugas + `verified_by_satpam` (+ *live workload* untuk Reviewer) |
 | `POST /agents/{nama}/ack` | Bearer Agent | Konfirmasi `{"trigger_id":"TRG-0001"}` & catat waktu mulai kerja |
+| `POST /agents/{nama}/submit` | Bearer Agent | Simpan teks `hasil_kerja` ke SQLite (`{"task_id":"...","result":"...","mark_done":true}`) |
 | `POST /agents/{nama}/publish` | Bearer Agent | Publikasi pesan bersih anti-embed (`channel: "review"` khusus Reviewer) |
 | `POST /simulate` | Bearer Master | Simulasi chat Discord lokal saat dijalankan dengan flag `--dry-run` |
 
@@ -86,7 +98,14 @@ flowchart TD
 
 ## Testing Lokal di Windows / Laptop
 
-1. **Jalankan seluruh Unit & Integration Test**:
+1. **Mode Chat Interaktif Terminal (`--chat`, paling gampang buat ngetes parsing Gemini!)**:
+   Isi `GEMINI_API_KEY` kamu di `.env`, lalu jalankan:
+   ```powershell
+   go run . --chat
+   ```
+   Ketik kalimat bebas langsung di prompt `Bos >` untuk melihat hasil JSON parsing Gemini dan balasan Satpam secara *real-time*!
+
+2. **Jalankan seluruh Unit & Integration Test**:
    ```powershell
    go test -v ./...
    ```

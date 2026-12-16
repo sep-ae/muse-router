@@ -17,6 +17,7 @@ import (
 
 // Task status constants.
 const (
+	StatusAntrean        = "antrean"
 	StatusMenungguIzin   = "menunggu_izin"
 	StatusDitugaskan     = "ditugaskan"
 	StatusMenungguReview = "menunggu_review"
@@ -30,14 +31,14 @@ const (
 
 // Trigger type constants.
 const (
-	TrigTugas          = "tugas"
-	TrigReview         = "review"
-	TrigRevisi         = "revisi"
-	TrigLolos          = "lolos"
-	TrigEskalasi       = "eskalasi"
-	TrigIzinTugas      = "izin_tugas"
-	TrigUsulDitolak    = "usul_ditolak"
-	TrigSubtugasBeres  = "subtugas_selesai"
+	TrigTugas         = "tugas"
+	TrigReview        = "review"
+	TrigRevisi        = "revisi"
+	TrigLolos         = "lolos"
+	TrigEskalasi      = "eskalasi"
+	TrigIzinTugas     = "izin_tugas"
+	TrigUsulDitolak   = "usul_ditolak"
+	TrigSubtugasBeres = "subtugas_selesai"
 )
 
 // Task represents a unit of work coordinated by Muse Router.
@@ -48,6 +49,7 @@ type Task struct {
 	ParentID           string    `json:"parent_id,omitempty"` // optional parent task ID for subtasks
 	Depth              int       `json:"depth"`
 	Deskripsi          string    `json:"deskripsi"`
+	HasilKerja         string    `json:"hasil_kerja,omitempty"` // full draft/result text stored directly in DB
 	Status             string    `json:"status"`
 	Putaran            int       `json:"putaran_revisi"`
 	JumlahPengingat    int       `json:"jumlah_pengingat"`
@@ -83,32 +85,48 @@ type Aktivitas struct {
 	Pesan string    `json:"pesan"`
 }
 
-// AgentWorkload summarizes live capacity and load for a single agent.
+// Schedule represents a recurring daily scheduled task (HH:MM).
+type Schedule struct {
+	ID            int    `json:"id"`
+	JamMenit      string `json:"jam_menit"`    // "07:00"
+	TargetAgent   string `json:"target_agent"` // specific agent or "" for auto-route
+	Deskripsi     string `json:"deskripsi"`
+	ChannelID     string `json:"channel_id"`
+	Aktif         bool   `json:"aktif"`
+	TerakhirJalan string `json:"terakhir_jalan,omitempty"` // "YYYY-MM-DD"
+}
+
+// AgentWorkload summarizes live capacity, load, and hook heartbeat status for a single agent.
 type AgentWorkload struct {
 	Agent            string     `json:"agent"`
 	IsReviewer       bool       `json:"is_reviewer"`
 	ActiveTasks      int        `json:"active_tasks"`      // ditugaskan + revisi
-	WaitingReview    int        `json:"waiting_review"`    // menunggu_review (for worker: submitted; for reviewer: queue to review)
+	QueuedTasks      int        `json:"queued_tasks"`      // antrean
+	WaitingReview    int        `json:"waiting_review"`    // menunggu_review
 	PendingProposals int        `json:"pending_proposals"` // menunggu_izin
 	BlockedTasks     int        `json:"blocked_tasks"`     // terkendala
 	CompletedTasks   int        `json:"completed_tasks"`   // selesai
 	MaxLoad          int        `json:"max_load"`
-	StatusLabel      string     `json:"status"`    // kosong | aktif | penuh
-	Indicator        string     `json:"indicator"` // 🟢 | 🟡 | 🔴
+	StatusLabel      string     `json:"status"`        // kosong | aktif | penuh
+	Indicator        string     `json:"indicator"`     // 🟢 | 🟡 | 🔴
+	OnlineStatus     string     `json:"online_status"` // online | offline | standby
+	IsOffline        bool       `json:"is_offline"`    // true when hook missed heartbeat while fleet is active
+	LastHeartbeat    *time.Time `json:"last_heartbeat,omitempty"`
 	ActiveTaskIDs    []string   `json:"active_task_ids,omitempty"`
 	LastActivity     *Aktivitas `json:"last_activity,omitempty"`
 }
 
 // Store manages ACID persistence using Pure-Go SQLite in WAL mode.
 type Store struct {
-	mu  sync.Mutex
-	dir string
-	db  *sql.DB
+	mu               sync.Mutex
+	dir              string
+	db               *sql.DB
+	heartbeatTimeout time.Duration
 }
 
 // Open opens (or creates) muse-router.db inside dir, applies schema migrations,
 // and imports legacy state.json automatically if present on first boot.
-func Open(dir string) (*Store, error) {
+func Open(dir string, heartbeatTimeout ...time.Duration) (*Store, error) {
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, fmt.Errorf("buat folder data: %w", err)
 	}
@@ -132,7 +150,12 @@ func Open(dir string) (*Store, error) {
 		}
 	}
 
-	s := &Store{dir: dir, db: db}
+	hb := 2 * time.Minute
+	if len(heartbeatTimeout) > 0 && heartbeatTimeout[0] > 0 {
+		hb = heartbeatTimeout[0]
+	}
+
+	s := &Store{dir: dir, db: db, heartbeatTimeout: hb}
 	if err := s.initSchema(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -160,6 +183,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 	parent_id TEXT NOT NULL DEFAULT '',
 	depth INTEGER NOT NULL DEFAULT 0,
 	deskripsi TEXT NOT NULL,
+	hasil_kerja TEXT NOT NULL DEFAULT '',
 	status TEXT NOT NULL,
 	putaran_revisi INTEGER NOT NULL DEFAULT 0,
 	jumlah_pengingat INTEGER NOT NULL DEFAULT 0,
@@ -207,13 +231,32 @@ CREATE TABLE IF NOT EXISTS agent_activities (
 	pesan TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS agent_heartbeats (
+	agent TEXT PRIMARY KEY,
+	last_poll TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS schedules (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	jam_menit TEXT NOT NULL,
+	target_agent TEXT NOT NULL DEFAULT '',
+	deskripsi TEXT NOT NULL,
+	channel_id TEXT NOT NULL DEFAULT '',
+	aktif INTEGER NOT NULL DEFAULT 1,
+	terakhir_jalan TEXT NOT NULL DEFAULT ''
+);
+
 CREATE TABLE IF NOT EXISTS counters (
 	kunci TEXT PRIMARY KEY,
 	nilai INTEGER NOT NULL
 );
 `
-	_, err := s.db.Exec(schema)
-	return err
+	if _, err := s.db.Exec(schema); err != nil {
+		return err
+	}
+	// Ensure column hasil_kerja exists if upgrading an earlier v5 DB.
+	_, _ = s.db.Exec(`ALTER TABLE tasks ADD COLUMN hasil_kerja TEXT NOT NULL DEFAULT ''`)
+	return nil
 }
 
 func (s *Store) migrateLegacyJSON() error {
@@ -411,8 +454,7 @@ func addEventTx(tx *sql.Tx, taskID, agent, peristiwa, detail string) error {
 	return err
 }
 
-// Transition atomically loads a task by ID, checks guard(t), mutates it via mutate(t),
-// optionally emits triggers/events returned by mutate, and persists everything in one SQLite transaction.
+// MutationEffect describes side effects emitted during Transition.
 type MutationEffect struct {
 	Triggers []struct {
 		Agent  string
@@ -425,6 +467,8 @@ type MutationEffect struct {
 	EventDetail string
 }
 
+// Transition atomically loads a task by ID, checks guard(t), mutates it via mutate(t),
+// optionally emits triggers/events returned by mutate, and persists everything in one SQLite transaction.
 func (s *Store) Transition(taskID string, guard func(t *Task) bool, mutate func(t *Task) MutationEffect) (Task, bool, error) {
 	id := strings.ToUpper(strings.TrimSpace(taskID))
 	if id == "" {
@@ -478,7 +522,117 @@ func (s *Store) Transition(taskID string, guard func(t *Task) bool, mutate func(
 	return *t, true, nil
 }
 
-// CancelAllActive cancels all currently active/pending/blocked tasks and marks pending triggers as acked.
+// SaveResult stores draft/output text directly on a task (and optionally transitions to menunggu_review).
+func (s *Store) SaveResult(agent, taskID, resultText string, markDone bool, reviewer string) (Task, bool, error) {
+	return s.Transition(taskID,
+		func(t *Task) bool {
+			return t.Agent == agent && t.Status != StatusSelesai && t.Status != StatusDibatalkan
+		},
+		func(t *Task) MutationEffect {
+			t.HasilKerja = strings.TrimSpace(resultText)
+			if !markDone {
+				return MutationEffect{
+					EventName:  "simpan_hasil",
+					EventAgent: agent,
+				}
+			}
+			t.Status = StatusMenungguReview
+			t.JumlahPengingat = 0
+			t.Kendala = ""
+			return MutationEffect{
+				Triggers: []struct{ Agent, Tipe, TaskID, Detail string }{
+					{Agent: reviewer, Tipe: TrigReview, TaskID: t.ID},
+				},
+				EventName:  "selesai_submit_api",
+				EventAgent: agent,
+			}
+		})
+}
+
+// DequeueAvailableTasks promotes queued tasks (StatusAntrean) in FIFO order whenever target workers have free capacity.
+func (s *Store) DequeueAvailableTasks(workers []string, allAgents []string, reviewer string, maxLoad int) ([]Task, error) {
+	wls, err := s.GetWorkloads(allAgents, reviewer, maxLoad)
+	if err != nil {
+		return nil, err
+	}
+	activeCount := map[string]int{}
+	offlineMap := map[string]bool{}
+	for _, w := range wls {
+		activeCount[w.Agent] = w.ActiveTasks
+		offlineMap[w.Agent] = w.IsOffline
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.Query(`SELECT `+taskColumns+` FROM tasks WHERE archived = 0 AND status = ? ORDER BY dibuat ASC, id ASC`, StatusAntrean)
+	if err != nil {
+		return nil, err
+	}
+	var queued []*Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		queued = append(queued, t)
+	}
+	rows.Close()
+
+	var dispatched []Task
+	now := time.Now()
+	for _, t := range queued {
+		chosen := t.Agent
+		// If current assigned agent is full or offline, see if another online worker has a free slot (unless proposer was explicitly bound).
+		if activeCount[chosen] >= maxLoad || offlineMap[chosen] {
+			alt := ""
+			bestLoad := maxLoad
+			for _, wName := range workers {
+				if offlineMap[wName] {
+					continue
+				}
+				if activeCount[wName] < bestLoad {
+					bestLoad = activeCount[wName]
+					alt = wName
+				}
+			}
+			if alt != "" {
+				chosen = alt
+			}
+		}
+		if activeCount[chosen] >= maxLoad {
+			continue
+		}
+
+		t.Agent = chosen
+		t.Status = StatusDitugaskan
+		t.Diperbarui = now
+		activeCount[chosen]++
+
+		if err := insertOrReplaceTaskTx(tx, t); err != nil {
+			return nil, err
+		}
+		if _, err := s.addTriggerTx(tx, chosen, TrigTugas, t.ID, "dari_antrean"); err != nil {
+			return nil, err
+		}
+		_ = addEventTx(tx, t.ID, chosen, "keluar_antrean", "")
+		dispatched = append(dispatched, *t)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return dispatched, nil
+}
+
+// CancelAllActive cancels all currently active/queued/pending/blocked tasks and marks pending triggers as acked.
 func (s *Store) CancelAllActive(reason string) ([]Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -489,9 +643,9 @@ func (s *Store) CancelAllActive(reason string) ([]Task, error) {
 	}
 	defer tx.Rollback()
 
-	rows, err := tx.Query(`SELECT ` + taskColumns + ` FROM tasks
-		WHERE archived = 0 AND status IN (?, ?, ?, ?, ?, ?)`,
-		StatusMenungguIzin, StatusDitugaskan, StatusMenungguReview, StatusRevisi, StatusTerkendala, StatusEskalasi)
+	rows, err := tx.Query(`SELECT `+taskColumns+` FROM tasks
+		WHERE archived = 0 AND status IN (?, ?, ?, ?, ?, ?, ?)`,
+		StatusAntrean, StatusMenungguIzin, StatusDitugaskan, StatusMenungguReview, StatusRevisi, StatusTerkendala, StatusEskalasi)
 	if err != nil {
 		return nil, err
 	}
@@ -520,7 +674,6 @@ func (s *Store) CancelAllActive(reason string) ([]Task, error) {
 		_ = addEventTx(tx, t.ID, t.Agent, "dibatalkan", reason)
 		cancelled = append(cancelled, *t)
 	}
-	// Clear pending triggers so agents don't wake up for cancelled work.
 	_, _ = tx.Exec(`UPDATE triggers SET sudah_ack = 1, ack_pada = ? WHERE sudah_ack = 0`, fmtTime(now))
 
 	if err := tx.Commit(); err != nil {
@@ -567,7 +720,7 @@ func (s *Store) GetTask(id string) (*Task, error) {
 	return getTaskQuery(s.db, strings.ToUpper(strings.TrimSpace(id)))
 }
 
-// ListTasks returns tasks filtered by includeArchived, ordered by ID ascending.
+// ListTasks returns tasks filtered by includeArchived, ordered by creation ascending.
 func (s *Store) ListTasks(includeArchived bool) ([]Task, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -591,6 +744,40 @@ func (s *Store) ListTasks(includeArchived bool) ([]Task, error) {
 			return nil, err
 		}
 		out = append(out, *t)
+	}
+	return out, nil
+}
+
+// RecordHeartbeat updates the last poll timestamp when an agent's hook fetches trigger.json.
+func (s *Store) RecordHeartbeat(agent string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, err := s.db.Exec(`INSERT INTO agent_heartbeats(agent, last_poll) VALUES (?, ?)
+		ON CONFLICT(agent) DO UPDATE SET last_poll = excluded.last_poll`,
+		agent, fmtTime(time.Now()))
+	return err
+}
+
+// GetHeartbeats returns the last poll timestamp recorded per agent.
+func (s *Store) GetHeartbeats() (map[string]time.Time, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.db.Query(`SELECT agent, last_poll FROM agent_heartbeats`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := map[string]time.Time{}
+	for rows.Next() {
+		var ag, ts string
+		if err := rows.Scan(&ag, &ts); err == nil {
+			if tm := parseTime(ts); !tm.IsZero() {
+				out[ag] = tm
+			}
+		}
 	}
 	return out, nil
 }
@@ -649,6 +836,8 @@ func (s *Store) AckTrigger(agent, triggerID string) (bool, error) {
 		fmtTime(now), strings.ToUpper(strings.TrimSpace(triggerID)), agent); err != nil {
 		return false, err
 	}
+	_, _ = tx.Exec(`INSERT INTO agent_heartbeats(agent, last_poll) VALUES (?, ?)
+		ON CONFLICT(agent) DO UPDATE SET last_poll = excluded.last_poll`, agent, fmtTime(now))
 
 	if sudahAck == 0 && (tipe == TrigTugas || tipe == TrigRevisi) {
 		t, err := getTaskTx(tx, taskID)
@@ -728,7 +917,7 @@ func (s *Store) CountPendingProposalsBy(proposer string) (int, error) {
 	return n, err
 }
 
-// GetWorkloads returns live workload metrics for all registered agents.
+// GetWorkloads returns live workload and heartbeat status for all registered agents.
 func (s *Store) GetWorkloads(allAgents []string, reviewer string, maxLoad int) ([]AgentWorkload, error) {
 	tasks, err := s.ListTasks(false)
 	if err != nil {
@@ -738,17 +927,45 @@ func (s *Store) GetWorkloads(allAgents []string, reviewer string, maxLoad int) (
 	if err != nil {
 		return nil, err
 	}
+	hbs, err := s.GetHeartbeats()
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now()
+	anyAgentOnline := false
+	for _, name := range allAgents {
+		if ts, ok := hbs[name]; ok && now.Sub(ts) <= s.heartbeatTimeout {
+			anyAgentOnline = true
+			break
+		}
+	}
 
 	byAgent := map[string]*AgentWorkload{}
 	for _, name := range allAgents {
 		w := &AgentWorkload{
-			Agent:      name,
-			IsReviewer: name == reviewer,
-			MaxLoad:    maxLoad,
+			Agent:        name,
+			IsReviewer:   name == reviewer,
+			MaxLoad:      maxLoad,
+			OnlineStatus: "standby",
 		}
 		if ak, ok := acts[name]; ok {
 			akCopy := ak
 			w.LastActivity = &akCopy
+		}
+		if ts, ok := hbs[name]; ok {
+			tsCopy := ts
+			w.LastHeartbeat = &tsCopy
+			if now.Sub(ts) <= s.heartbeatTimeout {
+				w.OnlineStatus = "online"
+			} else {
+				w.OnlineStatus = "offline"
+				w.IsOffline = true
+			}
+		} else if anyAgentOnline {
+			// At least one agent hook is actively polling while this agent hasn't polled -> treat as offline.
+			w.OnlineStatus = "offline"
+			w.IsOffline = true
 		}
 		byAgent[name] = w
 	}
@@ -773,6 +990,8 @@ func (s *Store) GetWorkloads(allAgents []string, reviewer string, maxLoad int) (
 		case StatusDitugaskan, StatusRevisi:
 			w.ActiveTasks++
 			w.ActiveTaskIDs = append(w.ActiveTaskIDs, t.ID)
+		case StatusAntrean:
+			w.QueuedTasks++
 		case StatusMenungguReview:
 			w.WaitingReview++
 		case StatusTerkendala:
@@ -799,6 +1018,9 @@ func (s *Store) GetWorkloads(allAgents []string, reviewer string, maxLoad int) (
 			load = w.ActiveTasks + w.WaitingReview + w.PendingProposals
 		}
 		switch {
+		case w.IsOffline:
+			w.StatusLabel = "offline"
+			w.Indicator = "⚫"
 		case load == 0:
 			w.StatusLabel = "kosong"
 			w.Indicator = "🟢"
@@ -814,7 +1036,7 @@ func (s *Store) GetWorkloads(allAgents []string, reviewer string, maxLoad int) (
 	return out, nil
 }
 
-// PickLeastBusyWorker selects the worker agent with the lowest active workload.
+// PickLeastBusyWorker selects the online worker agent with the lowest active workload.
 func (s *Store) PickLeastBusyWorker(workers []string, allAgents []string, reviewer string, maxLoad int) (string, AgentWorkload, error) {
 	wls, err := s.GetWorkloads(allAgents, reviewer, maxLoad)
 	if err != nil {
@@ -829,6 +1051,18 @@ func (s *Store) PickLeastBusyWorker(workers []string, allAgents []string, review
 	if len(candidates) == 0 {
 		candidates = allAgents
 	}
+
+	// Prefer non-offline workers whenever at least one candidate is online/standby.
+	var available []string
+	for _, name := range candidates {
+		if !wlMap[name].IsOffline {
+			available = append(available, name)
+		}
+	}
+	if len(available) > 0 {
+		candidates = available
+	}
+
 	best := candidates[0]
 	bestW := wlMap[best]
 	for _, name := range candidates[1:] {
@@ -842,10 +1076,113 @@ func (s *Store) PickLeastBusyWorker(workers []string, allAgents []string, review
 	return best, bestW, nil
 }
 
-// ProcessReminders finds tasks needing a reminder (or exceeding maxReminders -> auto-terkendala).
+// ---------- Recurring Daily Schedules (!jadwal) ----------
+
+func (s *Store) AddSchedule(jamMenit, targetAgent, deskripsi, channelID string) (Schedule, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	res, err := s.db.Exec(`INSERT INTO schedules(jam_menit, target_agent, deskripsi, channel_id, aktif)
+		VALUES (?, ?, ?, ?, 1)`, jamMenit, targetAgent, deskripsi, channelID)
+	if err != nil {
+		return Schedule{}, err
+	}
+	id, _ := res.LastInsertId()
+	return Schedule{
+		ID:          int(id),
+		JamMenit:    jamMenit,
+		TargetAgent: targetAgent,
+		Deskripsi:   deskripsi,
+		ChannelID:   channelID,
+		Aktif:       true,
+	}, nil
+}
+
+func (s *Store) ListSchedules() ([]Schedule, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.db.Query(`SELECT id, jam_menit, target_agent, deskripsi, channel_id, aktif, terakhir_jalan
+		FROM schedules WHERE aktif = 1 ORDER BY jam_menit ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []Schedule
+	for rows.Next() {
+		var sc Schedule
+		var aktif int
+		if err := rows.Scan(&sc.ID, &sc.JamMenit, &sc.TargetAgent, &sc.Deskripsi, &sc.ChannelID, &aktif, &sc.TerakhirJalan); err != nil {
+			return nil, err
+		}
+		sc.Aktif = aktif != 0
+		out = append(out, sc)
+	}
+	return out, nil
+}
+
+func (s *Store) DeleteSchedule(id int) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	res, err := s.db.Exec(`DELETE FROM schedules WHERE id = ?`, id)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// PopDueSchedules returns active schedules matching now's HH:MM that haven't fired today yet, marking them fired for today.
+func (s *Store) PopDueSchedules(now time.Time) ([]Schedule, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	hhmm := now.Format("15:04")
+	today := now.Format("2006-01-02")
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.Query(`SELECT id, jam_menit, target_agent, deskripsi, channel_id, aktif, terakhir_jalan
+		FROM schedules WHERE aktif = 1 AND jam_menit = ? AND terakhir_jalan != ?`, hhmm, today)
+	if err != nil {
+		return nil, err
+	}
+	var due []Schedule
+	for rows.Next() {
+		var sc Schedule
+		var aktif int
+		if err := rows.Scan(&sc.ID, &sc.JamMenit, &sc.TargetAgent, &sc.Deskripsi, &sc.ChannelID, &aktif, &sc.TerakhirJalan); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		sc.Aktif = aktif != 0
+		sc.TerakhirJalan = today
+		due = append(due, sc)
+	}
+	rows.Close()
+
+	for _, sc := range due {
+		if _, err := tx.Exec(`UPDATE schedules SET terakhir_jalan = ? WHERE id = ?`, today, sc.ID); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return due, nil
+}
+
+// ---------- Reminders ----------
+
 type ReminderAction struct {
 	Task           Task
-	TargetAgent    string // worker or reviewer
+	TargetAgent    string
 	TriggerType    string
 	AutoTerkendala bool
 }
@@ -901,7 +1238,6 @@ func (s *Store) ProcessReminders(remindEvery time.Duration, maxReminders int, re
 		}
 
 		if t.JumlahPengingat >= maxReminders {
-			// Stop infinite reminder spam (like T-004 10h loop): mark terkendala automatically!
 			t.Status = StatusTerkendala
 			t.Diperbarui = now
 			t.TerakhirDiingatkan = now
@@ -944,7 +1280,7 @@ func (s *Store) ProcessReminders(remindEvery time.Duration, maxReminders int, re
 
 // ---------- SQL helpers ----------
 
-const taskColumns = `id, agent, proposer, parent_id, depth, deskripsi, status,
+const taskColumns = `id, agent, proposer, parent_id, depth, deskripsi, hasil_kerja, status,
 	putaran_revisi, jumlah_pengingat, archived, channel_id, source_msg_url, result_msg_url,
 	kendala, catatan_json, dibuat, diperbarui, mulai_dikerjakan, selesai_pada, terakhir_diingatkan`
 
@@ -957,7 +1293,7 @@ func scanTask(sc rowScanner) (*Task, error) {
 	var archivedInt int
 	var catatanRaw, dibuat, diperbarui, mulai, selesai, diingatkan string
 	err := sc.Scan(
-		&t.ID, &t.Agent, &t.Proposer, &t.ParentID, &t.Depth, &t.Deskripsi, &t.Status,
+		&t.ID, &t.Agent, &t.Proposer, &t.ParentID, &t.Depth, &t.Deskripsi, &t.HasilKerja, &t.Status,
 		&t.Putaran, &t.JumlahPengingat, &archivedInt, &t.ChannelID, &t.SourceMessageURL, &t.ResultMessageURL,
 		&t.Kendala, &catatanRaw, &dibuat, &diperbarui, &mulai, &selesai, &diingatkan,
 	)
@@ -1006,11 +1342,11 @@ func insertOrReplaceTaskTx(tx *sql.Tx, t *Task) error {
 		archInt = 1
 	}
 	_, err := tx.Exec(`INSERT OR REPLACE INTO tasks(
-		id, agent, proposer, parent_id, depth, deskripsi, status,
+		id, agent, proposer, parent_id, depth, deskripsi, hasil_kerja, status,
 		putaran_revisi, jumlah_pengingat, archived, channel_id, source_msg_url, result_msg_url,
 		kendala, catatan_json, dibuat, diperbarui, mulai_dikerjakan, selesai_pada, terakhir_diingatkan
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		t.ID, t.Agent, t.Proposer, t.ParentID, t.Depth, t.Deskripsi, t.Status,
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		t.ID, t.Agent, t.Proposer, t.ParentID, t.Depth, t.Deskripsi, t.HasilKerja, t.Status,
 		t.Putaran, t.JumlahPengingat, archInt, t.ChannelID, t.SourceMessageURL, t.ResultMessageURL,
 		t.Kendala, catJSON, fmtTime(t.Dibuat), fmtTime(t.Diperbarui),
 		fmtTime(t.MulaiDikerjakan), fmtTime(t.SelesaiPada), fmtTime(t.TerakhirDiingatkan),

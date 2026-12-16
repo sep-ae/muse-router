@@ -37,7 +37,7 @@ if [[ ! -f "$ENV_FILE" ]]; then
 SERVER_NAME="Area 51"
 ROOM_CHANNEL_ID=ISI_ID_KANAL_ROOM_AGENT
 GEMINI_API_KEY=ISI_GEMINI_API_KEY
-GEMINI_MODEL=gemini-2.5-flash
+GEMINI_MODEL=gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemma-4-31b-it
 AGENT_SKILLS="budi:riset cepat, berita harian, data pasar;claude:analisis mendalam, koding, arsitektur"
 MAX_LOAD_PER_AGENT=3
 MAX_REMINDERS=3

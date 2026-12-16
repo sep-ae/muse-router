@@ -145,44 +145,51 @@ func TestSQLiteLegacyMigration(t *testing.T) {
 	}
 }
 
-func TestMultiTaskSplitAndStopAllFixes(t *testing.T) {
+func TestMandorFlowDelegationAndStopAll(t *testing.T) {
 	_, st, coord, _, dry := setupTestEnv(t, "")
 
-	// Screenshot bug #1: "@Claude jam berapa sekarang di tokyo @Budi jam berapa sekarang diburundi"
+	// 1. Owner chat goes to Mandor (freiren) first, even when naming workers.
 	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
 		ID:        "m1",
 		GuildID:   "g1",
 		ChannelID: "1001",
 		AuthorID:  "777", // owner
-		Content:   "<@333> jam berapa sekarang di tokyo <@222> jam berapa sekarang diburundi",
+		Content:   "<@333> jam berapa di tokyo <@222> jam berapa di burundi",
 	})
 
 	tasks, err := st.ListTasks(false)
-	if err != nil || len(tasks) != 2 {
-		t.Fatalf("expected 2 separate tasks created, got %d (%+v)", len(tasks), tasks)
+	if err != nil || len(tasks) != 1 || tasks[0].Agent != "freiren" {
+		t.Fatalf("expected 1 mandor task for freiren, got %+v", tasks)
 	}
-	if tasks[0].Agent != "claude" || !strings.Contains(tasks[0].Deskripsi, "tokyo") {
-		t.Errorf("task[0] wrong: %+v", tasks[0])
-	}
-	if tasks[1].Agent != "budi" || !strings.Contains(tasks[1].Deskripsi, "diburundi") {
-		t.Errorf("task[1] wrong: %+v", tasks[1])
-	}
+	mandorID := tasks[0].ID
 
-	// Plain text direct name without @ mention ("cloude analisis grafik")
+	// 2. Mandor Freiren delegates to claude and budi in #room-agent -> splits into 2 worker subtasks
+	// AND auto-closes mandor task mandorID!
 	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
-		ID:        "m2",
-		GuildID:   "g1",
-		ChannelID: "1001",
-		AuthorID:  "777",
-		Content:   "cloude analisis grafik mingguan",
+		ID:          "m2",
+		GuildID:     "g1",
+		ChannelID:   "5002",
+		AuthorID:    "111",
+		AuthorIsBot: true,
+		Content:     "[parent:" + mandorID + "] <@333> jam berapa di tokyo <@222> jam berapa di burundi",
 	})
+
 	tasks, _ = st.ListTasks(false)
-	if len(tasks) != 3 || tasks[2].Agent != "claude" {
-		t.Fatalf("plain name typo 'cloude' did not route to claude: %+v", tasks)
+	if len(tasks) != 3 {
+		t.Fatalf("expected 3 tasks (1 mandor + 2 workers), got %d (%+v)", len(tasks), tasks)
+	}
+	if tasks[0].Status != store.StatusSelesai {
+		t.Errorf("mandor task should auto-close selesai upon [parent:%s] delegation, got %s", mandorID, tasks[0].Status)
+	}
+	if tasks[1].Agent != "claude" || tasks[1].ParentID != mandorID {
+		t.Errorf("subtask[1] wrong: %+v", tasks[1])
+	}
+	if tasks[2].Agent != "budi" || tasks[2].ParentID != mandorID {
+		t.Errorf("subtask[2] wrong: %+v", tasks[2])
 	}
 
 	_ = dry.Drain()
-	// Screenshot bug #2: "@Freiren stop semua tugas agent sekarang" -> MUST cancel all 3 tasks, NOT create task #4!
+	// 3. "@Freiren stop semua tugas agent sekarang" -> cancels active tasks, does NOT create new task.
 	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
 		ID:        "m3",
 		GuildID:   "g1",
@@ -193,16 +200,16 @@ func TestMultiTaskSplitAndStopAllFixes(t *testing.T) {
 
 	tasksAfter, _ := st.ListTasks(false)
 	if len(tasksAfter) != 3 {
-		t.Fatalf("stop-all must NOT create a 4th task, got %d tasks", len(tasksAfter))
+		t.Fatalf("stop-all must NOT create a new task, got %d tasks", len(tasksAfter))
 	}
-	for _, tk := range tasksAfter {
+	for _, tk := range tasksAfter[1:] {
 		if tk.Status != store.StatusDibatalkan {
-			t.Errorf("expected task %s cancelled, got %s", tk.ID, tk.Status)
+			t.Errorf("expected worker task %s cancelled, got %s", tk.ID, tk.Status)
 		}
 	}
 }
 
-func TestGeminiSmartRouterAndRateLimitFallback(t *testing.T) {
+func TestGeminiBriefCorrectorAndMandorOfflineNotice(t *testing.T) {
 	failGemini := false
 	mockGemini := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("x-goog-api-key") != "test-gemini-key" {
@@ -218,7 +225,7 @@ func TestGeminiSmartRouterAndRateLimitFallback(t *testing.T) {
 				{
 					"content": map[string]any{
 						"parts": []map[string]string{
-							{"text": `{"intent":"assign_tasks","reason":"claude kosong dan ahli koding","tasks":[{"agent":"claude","description":"audit keamanan kontrak pintar"}]}`},
+							{"text": `{"intent":"assign_tasks","reason":"koreksi brief untuk mandor","brief":"freiren, suruh budi cek cuaca dan claude coding aplikasi kasir"}`},
 						},
 					},
 				},
@@ -228,27 +235,48 @@ func TestGeminiSmartRouterAndRateLimitFallback(t *testing.T) {
 	}))
 	defer mockGemini.Close()
 
-	_, st, coord, _, _ := setupTestEnv(t, mockGemini.URL)
+	_, st, coord, srv, dry := setupTestEnv(t, mockGemini.URL)
+	h := srv.Handler()
 
-	// 1. Free-form owner message without agent name routes via Gemini to claude.
+	// 1. Free-form typo message gets corrected by Gemini and sent to mandor freiren + displayed in #room-agent.
 	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
 		ID: "g-1", ChannelID: "1001", AuthorID: "777",
-		Content: "tolong audit keamanan kontrak pintar hari ini",
+		Content: "fre suruh bud cek cuaca sm clod coding kasir",
 	})
 	tasks, _ := st.ListTasks(false)
-	if len(tasks) != 1 || tasks[0].Agent != "claude" {
-		t.Fatalf("expected Gemini to route to claude, got %+v", tasks)
+	if len(tasks) != 1 || tasks[0].Agent != "freiren" || !strings.Contains(tasks[0].Deskripsi, "freiren, suruh budi cek cuaca") {
+		t.Fatalf("expected Gemini brief routed to freiren, got %+v", tasks)
+	}
+	msgs := dry.Drain()
+	foundRoomBrief := false
+	for _, m := range msgs {
+		if m.ChannelID == "5002" && strings.Contains(m.Content, "BRIEF MANDOR") {
+			foundRoomBrief = true
+		}
+	}
+	if !foundRoomBrief {
+		t.Fatalf("expected corrected brief displayed in #room-agent (5002), got: %+v", msgs)
 	}
 
-	// 2. Simulate Gemini 429 rate-limit: "!tugas ..." must seamlessly fall back to least-busy worker (budi, since claude has 1 active task!).
+	// 2. If only budi polls trigger.json while freiren has NOT polled -> freiren is offline (Option 2c):
+	// Satpam must notify owner & NOT create a task!
+	reqHB := httptest.NewRequest(http.MethodGet, "/agents/budi/trigger.json", nil)
+	recHB := httptest.NewRecorder()
+	h.ServeHTTP(recHB, reqHB)
+
 	failGemini = true
+	_ = dry.Drain()
 	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
 		ID: "g-2", ChannelID: "1001", AuthorID: "777",
-		Content: "!tugas rangkum berita umum sore ini",
+		Content: "!tugas rangkum berita sore ini",
 	})
-	tasks, _ = st.ListTasks(false)
-	if len(tasks) != 2 || tasks[1].Agent != "budi" {
-		t.Fatalf("expected workload fallback to pick idle worker 'budi', got %+v", tasks)
+	tasks2, _ := st.ListTasks(false)
+	if len(tasks2) != 1 {
+		t.Fatalf("expected task withheld when mandor freiren is offline, got %d tasks", len(tasks2))
+	}
+	offlineMsgs := dry.Drain()
+	if len(offlineMsgs) == 0 || !strings.Contains(offlineMsgs[0].Content, "offline") {
+		t.Fatalf("expected offline warning for owner (option 2c), got: %+v", offlineMsgs)
 	}
 }
 
@@ -256,10 +284,10 @@ func TestProposalApprovalWorkloadRerouteAndCallback(t *testing.T) {
 	_, st, coord, srv, _ := setupTestEnv(t, "")
 	httpHandler := srv.Handler()
 
-	// Make claude busy first with an owner task.
+	// Make claude busy first via mandor delegation.
 	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
-		ID: "p1", ChannelID: "5002", AuthorID: "777",
-		Content: "claude kerjakan modul utama",
+		ID: "p1", ChannelID: "5002", AuthorID: "111", AuthorIsBot: true,
+		Content: "<@333> kerjakan modul utama",
 	})
 
 	// Budi proposes a task: "USUL @claude tarik data Q3"
@@ -395,3 +423,153 @@ func TestAntiEmbedSanitizerAndCleanPublish(t *testing.T) {
 		t.Fatalf("published message still contains unsuppressed external links:\n%s", out[0].Content)
 	}
 }
+
+func TestDraftCaptureSubmitAndAutoForwardLolosToReview(t *testing.T) {
+	_, st, coord, _, dry := setupTestEnv(t, "")
+
+	// Mandor assigns task to budi with reply context & attachment URL.
+	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
+		ID:             "d1",
+		ChannelID:      "5002",
+		AuthorID:       "111",
+		AuthorIsBot:    true,
+		Content:        "budi analisis grafik ini",
+		ReplyContent:   "BTC menyentuh 44,673 USD pagi ini",
+		AttachmentURLs: []string{"https://cdn.discordapp.com/attachments/1/2/chart.png"},
+	})
+	tasks, _ := st.ListTasks(false)
+	if len(tasks) != 1 || !strings.Contains(tasks[0].Deskripsi, "BTC menyentuh 44,673") || !strings.Contains(tasks[0].Deskripsi, "chart.png") {
+		t.Fatalf("reply & attachment context not enriched: %+v", tasks)
+	}
+	taskID := tasks[0].ID
+
+	// Budi posts draft in #room-agent, then posts "SELESAI <ID>".
+	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
+		ID: "d2", ChannelID: "5002", AuthorID: "222", AuthorIsBot: true,
+		Content: "Draf Budi: Support BTC kuat di 43,200 dengan sumber https://oreum.io/btc",
+	})
+	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
+		ID: "d3", ChannelID: "5002", AuthorID: "222", AuthorIsBot: true,
+		Content: "SELESAI " + taskID,
+	})
+
+	saved, _ := st.GetTask(taskID)
+	if !strings.Contains(saved.HasilKerja, "Draf Budi: Support BTC kuat") {
+		t.Fatalf("expected HasilKerja captured automatically from agent draft, got: %q", saved.HasilKerja)
+	}
+
+	_ = dry.Drain()
+	// Reviewer Freiren replies "LOLOS <ID>\n<clean summary with bare link>" -> Satpam must auto-forward clean zero-embed card to #review (5001)!
+	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
+		ID: "d4", ChannelID: "5002", AuthorID: "111", AuthorIsBot: true,
+		Content: "LOLOS " + taskID + "\n- BTC stabil di atas support $43.200\n- Sumber: [OREUM](https://oreum.io/btc)",
+	})
+
+	msgs := dry.Drain()
+	foundReview := false
+	for _, m := range msgs {
+		if m.ChannelID == "5001" {
+			foundReview = true
+			if !strings.Contains(m.Content, "(<https://oreum.io/btc>)") {
+				t.Fatalf("auto-forwarded #review message did not suppress link embed:\n%s", m.Content)
+			}
+		}
+	}
+	if !foundReview {
+		t.Fatalf("expected Satpam to auto-forward summary to #review (5001), got: %+v", msgs)
+	}
+}
+
+func TestOverloadQueueHeartbeatAndSchedule(t *testing.T) {
+	_, st, coord, srv, dry := setupTestEnv(t, "")
+	h := srv.Handler()
+
+	// 1. Heartbeat test: both freiren & budi poll trigger.json -> claude (never polled) is treated as offline!
+	for _, ag := range []string{"freiren", "budi"} {
+		reqHB := httptest.NewRequest(http.MethodGet, "/agents/"+ag+"/trigger.json", nil)
+		recHB := httptest.NewRecorder()
+		h.ServeHTTP(recHB, reqHB)
+		if recHB.Code != http.StatusOK {
+			t.Fatalf("trigger.json failed for %s: %d", ag, recHB.Code)
+		}
+	}
+
+	// Mandor delegates 2 tasks to online budi, then 3rd task beyond MaxLoadPerAgent=2 must enter StatusAntrean!
+	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
+		ID: "q1", ChannelID: "5002", AuthorID: "111", AuthorIsBot: true,
+		Content: "budi tugas pertama",
+	})
+	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
+		ID: "q2", ChannelID: "5002", AuthorID: "111", AuthorIsBot: true,
+		Content: "budi tugas kedua",
+	})
+	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
+		ID: "q3", ChannelID: "5002", AuthorID: "111", AuthorIsBot: true,
+		Content: "budi tugas ketiga masuk antrean",
+	})
+
+	tasks, _ := st.ListTasks(false)
+	if len(tasks) != 3 {
+		t.Fatalf("expected 3 tasks, got %d", len(tasks))
+	}
+	if tasks[0].Agent != "budi" || tasks[1].Agent != "budi" {
+		t.Fatalf("expected tasks routed to online budi, got %s and %s", tasks[0].Agent, tasks[1].Agent)
+	}
+	if tasks[2].Status != store.StatusAntrean {
+		t.Fatalf("expected 3rd task beyond MaxLoadPerAgent=2 to enter StatusAntrean, got %s", tasks[2].Status)
+	}
+
+	// Budi completes task[0] via HTTP /submit with mark_done=true -> task[2] must auto-dequeue to StatusDitugaskan!
+	reqSub := httptest.NewRequest(http.MethodPost, "/agents/budi/submit",
+		strings.NewReader(`{"task_id":"`+tasks[0].ID+`","result":"hasil tugas 1","mark_done":true}`))
+	reqSub.Header.Set("Authorization", "Bearer tok-budi")
+	recSub := httptest.NewRecorder()
+	h.ServeHTTP(recSub, reqSub)
+	if recSub.Code != http.StatusOK {
+		t.Fatalf("/submit failed: %d %s", recSub.Code, recSub.Body.String())
+	}
+
+	dequeued, _ := st.GetTask(tasks[2].ID)
+	if dequeued.Status != store.StatusDitugaskan {
+		t.Fatalf("expected queued task %s to auto-dispatch to ditugaskan, got %s", dequeued.ID, dequeued.Status)
+	}
+
+	// 2. Daily Schedule (!jadwal) test:
+	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
+		ID: "s1", ChannelID: "5002", AuthorID: "777",
+		Content: "!jadwal tambah 07:30 budi ringkas BTC pagi",
+	})
+	schedTime, _ := time.Parse("2006-01-02 15:04", "2026-12-17 07:30")
+	coord.RunScheduleTick(context.Background(), schedTime)
+
+	allTasks, _ := st.ListTasks(false)
+	if len(allTasks) != 4 || !strings.Contains(allTasks[3].Deskripsi, "ringkas BTC pagi") {
+		t.Fatalf("expected scheduled task fired at 07:30, got tasks: %+v", allTasks)
+	}
+	// Second tick on same day must NOT duplicate!
+	coord.RunScheduleTick(context.Background(), schedTime)
+	allTasks2, _ := st.ListTasks(false)
+	if len(allTasks2) != 4 {
+		t.Fatalf("schedule fired twice on same day: %d tasks", len(allTasks2))
+	}
+
+	// 3. !summary, !detail, and !help commands:
+	_ = dry.Drain()
+	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
+		ID: "cmd-1", ChannelID: "1001", AuthorID: "777", Content: "!summary",
+	})
+	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
+		ID: "cmd-2", ChannelID: "1001", AuthorID: "777", Content: "!detail " + tasks[0].ID,
+	})
+	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
+		ID: "cmd-3", ChannelID: "1001", AuthorID: "777", Content: "!help",
+	})
+	cmdMsgs := dry.Drain()
+	if len(cmdMsgs) != 3 ||
+		!strings.Contains(cmdMsgs[0].Content, "Yang Sedang Dikerjakan") ||
+		!strings.Contains(cmdMsgs[1].Content, "Detail `"+tasks[0].ID+"`") ||
+		!strings.Contains(cmdMsgs[2].Content, "Daftar Perintah") {
+		t.Fatalf("!summary / !detail / !help output unexpected: %+v", cmdMsgs)
+	}
+}
+

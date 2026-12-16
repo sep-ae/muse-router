@@ -96,6 +96,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /agents/{nama}/trigger.json", s.handleTrigger)
 	mux.HandleFunc("GET /agents/{nama}/task/{id}", s.authAgent(s.handleTaskDetail))
 	mux.HandleFunc("POST /agents/{nama}/ack", s.authAgent(s.handleAck))
+	mux.HandleFunc("POST /agents/{nama}/submit", s.authAgent(s.handleSubmit))
 	mux.HandleFunc("POST /agents/{nama}/publish", s.authAgent(s.handlePublish))
 	mux.HandleFunc("POST /simulate", s.authMaster(s.handleSimulate))
 	return mux
@@ -162,6 +163,7 @@ func (s *Server) handleWorkload(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleTrigger is public and intentionally minimal: only id, tipe, task_id, dibuat.
+// Polling trigger.json also updates the agent's hook heartbeat so offline agents are detected automatically.
 func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 	rawName := strings.ToLower(strings.TrimSpace(r.PathValue("nama")))
 	agent, ok := s.cfg.ResolveAgent(rawName)
@@ -169,6 +171,7 @@ func (s *Server) handleTrigger(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "agent tidak dikenal")
 		return
 	}
+	_ = s.st.RecordHeartbeat(agent)
 	trigs, err := s.st.PendingTriggers(agent)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "gagal baca trigger")
@@ -212,12 +215,13 @@ func (s *Server) handleTaskDetail(w http.ResponseWriter, r *http.Request) {
 		"review_output_rules":  "Ringkas, to-the-point tanpa basa-basi teknis. Semua link eksternal WAJIB memakai format list - [Sumber](<https://...>) dan Discord flags:4 (SUPPRESS_EMBEDS).",
 	}
 
-	// Attach live workload context automatically for reviewer so Freiren can balance delegations!
+	// Attach live workload context automatically for reviewer/mandor so Freiren can balance delegations!
 	if agent == s.cfg.Reviewer {
 		if wls, err := s.st.GetWorkloads(s.cfg.SortedAgents(), s.cfg.Reviewer, s.cfg.MaxLoadPerAgent); err == nil {
 			idle, _, _ := s.st.PickLeastBusyWorker(s.cfg.WorkerAgents(), s.cfg.SortedAgents(), s.cfg.Reviewer, s.cfg.MaxLoadPerAgent)
 			resp["workloads"] = wls
 			resp["recommended_idle_worker"] = idle
+			resp["mandor_hint"] = "Kamu adalah mandor & reviewer. Cek workloads di atas: seimbangkan beban kerja antar pekerja (budi/claude). Bila pekerja yang disebut bos sedang lebih sibuk dari temannya, kamu boleh langsung alihkan/sarankan ke pekerja yang paling luang. Delegasikan di #room-agent dengan @budi <tugas> atau @claude <tugas>, lalu tutup brief mandor dengan SELESAI <ID>."
 		}
 	}
 
@@ -239,6 +243,33 @@ func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "acknowledged": found})
+}
+
+// handleSubmit stores full draft/result text directly into SQLite (and optionally marks the task ready for review).
+func (s *Server) handleSubmit(w http.ResponseWriter, r *http.Request) {
+	agent := r.PathValue("nama")
+	var body struct {
+		TaskID   string `json:"task_id"`
+		Result   string `json:"result"`
+		MarkDone bool   `json:"mark_done"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.TaskID) == "" || strings.TrimSpace(body.Result) == "" {
+		writeJSONError(w, http.StatusBadRequest, "body tidak valid (butuh task_id dan result)")
+		return
+	}
+	t, ok, err := s.st.SaveResult(agent, body.TaskID, body.Result, body.MarkDone, s.cfg.Reviewer)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "gagal simpan hasil")
+		return
+	}
+	if !ok {
+		writeJSONError(w, http.StatusForbidden, "tugas tidak ditemukan atau bukan milikmu")
+		return
+	}
+	if body.MarkDone && s.coord != nil {
+		s.coord.DispatchQueue()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "task": t})
 }
 
 // handlePublish lets Reviewer (or workers) publish clean, zero-embed formatted messages via Satpam.
