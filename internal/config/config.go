@@ -29,6 +29,8 @@ type Config struct {
 	DataDir             string
 	RemindEvery         time.Duration
 	MaxReminders        int
+	StatusInterval      time.Duration
+	AckWarnAfter        time.Duration
 	MaxLoadPerAgent     int
 	MaxRevisionRounds   int
 	MaxSubtaskDepth     int
@@ -115,6 +117,12 @@ func Load(dryRun bool) (Config, error) {
 
 	remindMin := envInt("REMIND_MINUTES", 30, 1)
 	c.RemindEvery = time.Duration(remindMin) * time.Minute
+
+	statusMin := envInt("STATUS_INTERVAL_MINUTES", 5, 1)
+	c.StatusInterval = time.Duration(statusMin) * time.Minute
+
+	ackWarnMin := envInt("ACK_WARN_MINUTES", 5, 1)
+	c.AckWarnAfter = time.Duration(ackWarnMin) * time.Minute
 
 	retHours := envInt("TRIGGER_RETENTION_HOURS", 72, 1)
 	c.TriggerRetention = time.Duration(retHours) * time.Hour

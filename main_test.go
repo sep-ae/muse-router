@@ -573,3 +573,78 @@ func TestOverloadQueueHeartbeatAndSchedule(t *testing.T) {
 	}
 }
 
+func TestAckAnnouncementMilestoneAndStatusTicks(t *testing.T) {
+	cfg, st, coord, srv, dry := setupTestEnv(t, "")
+	cfg.AckWarnAfter = 10 * time.Millisecond
+	coord = discord.NewCoordinator(cfg, st, router.New(cfg), dry)
+	srv = api.NewServer(cfg, st, coord, dry, dry)
+	h := srv.Handler()
+
+	// 1. Create a task for freiren (Mandor) via owner message
+	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
+		ID: "m-ack-1", ChannelID: "1001", AuthorID: "777",
+		Content: "@freiren rangkum berita pasar pagi",
+	})
+	_ = dry.Drain()
+
+	tasks, _ := st.ListTasks(false)
+	if len(tasks) != 1 {
+		t.Fatalf("expected 1 task, got %d", len(tasks))
+	}
+	taskID := tasks[0].ID
+
+	// 2. Un-acked warning fires once after AckWarnAfter
+	time.Sleep(15 * time.Millisecond)
+	coord.RunAckWarnTick()
+	warnMsgs := dry.Drain()
+	if len(warnMsgs) != 1 || !strings.Contains(warnMsgs[0].Content, "⏳ `"+taskID+"` belum di-ack <@111>") {
+		t.Fatalf("expected ack warning message, got %+v", warnMsgs)
+	}
+	// Second tick must NOT repeat the same ack warning
+	coord.RunAckWarnTick()
+	if again := dry.Drain(); len(again) != 0 {
+		t.Fatalf("ack warning should fire at most once, got %+v", again)
+	}
+
+	// 3. Agent acks trigger via HTTP -> Satpam posts "mulai mengerjakan" to #room-agent
+	trigs, err := st.PendingTriggers("freiren")
+	if err != nil || len(trigs) != 1 {
+		t.Fatalf("expected 1 pending trigger for freiren, got %d (err=%v)", len(trigs), err)
+	}
+	ackReq := httptest.NewRequest(http.MethodPost, "/agents/freiren/ack", strings.NewReader(`{"trigger_id":"`+trigs[0].ID+`"}`))
+	ackReq.Header.Set("Authorization", "Bearer tok-freiren")
+	ackRec := httptest.NewRecorder()
+	h.ServeHTTP(ackRec, ackReq)
+	if ackRec.Code != http.StatusOK {
+		t.Fatalf("ack HTTP failed: %d %s", ackRec.Code, ackRec.Body.String())
+	}
+	ackMsgs := dry.Drain()
+	if len(ackMsgs) != 1 || ackMsgs[0].ChannelID != "5002" || !strings.Contains(ackMsgs[0].Content, "▶️ freiren mulai mengerjakan `"+taskID+"`") {
+		t.Fatalf("expected start announcement in #room-agent, got %+v", ackMsgs)
+	}
+
+	// 4. Agent posts MILESTONE -> recorded and included in 5-minute status summary
+	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
+		ID: "m-ms-1", ChannelID: "5002", AuthorID: "111",
+		Content: "MILESTONE " + taskID + ": naskah selesai, render jalan",
+	})
+	coord.RunStatusTick(time.Now())
+	statusMsgs := dry.Drain()
+	if len(statusMsgs) != 1 || !strings.Contains(statusMsgs[0].Content, "📊 ") ||
+		!strings.Contains(statusMsgs[0].Content, taskID+" freiren: dikerjakan") ||
+		!strings.Contains(statusMsgs[0].Content, "milestone: naskah selesai, render jalan") {
+		t.Fatalf("unexpected 5-minute status summary: %+v", statusMsgs)
+	}
+
+	// 5. Complete the task -> status summary stops automatically
+	coord.HandleIncoming(context.Background(), discord.IncomingMessage{
+		ID: "m-done-1", ChannelID: "5002", AuthorID: "111",
+		Content: "SELESAI " + taskID,
+	})
+	_ = dry.Drain()
+	coord.RunStatusTick(time.Now())
+	if afterDone := dry.Drain(); len(afterDone) != 0 {
+		t.Fatalf("expected no status summary when no active tasks remain, got %+v", afterDone)
+	}
+}
+

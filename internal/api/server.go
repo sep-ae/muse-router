@@ -237,12 +237,28 @@ func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "body tidak valid (butuh trigger_id)")
 		return
 	}
-	found, err := s.st.AckTrigger(agent, body.TriggerID)
+	res, err := s.st.AckTriggerDetail(agent, body.TriggerID)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "gagal ack trigger")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "acknowledged": found})
+	if res.Found && res.FirstAck && (res.Tipe == store.TrigTugas || res.Tipe == store.TrigRevisi) && s.msg != nil {
+		ch := s.cfg.RoomChan
+		if ch == "" {
+			ch = res.TaskChannel
+		}
+		if ch == "" {
+			ch = s.cfg.ReviewChan
+		}
+		if ch != "" {
+			if res.TaskTitle != "" {
+				s.msg.Send(ch, "▶️ "+agent+" mulai mengerjakan `"+res.TaskID+"` ("+res.TaskTitle+")")
+			} else {
+				s.msg.Send(ch, "▶️ "+agent+" mulai mengerjakan `"+res.TaskID+"`")
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "acknowledged": res.Found})
 }
 
 // handleSubmit stores full draft/result text directly into SQLite (and optionally marks the task ready for review).

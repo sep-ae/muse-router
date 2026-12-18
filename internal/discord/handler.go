@@ -177,6 +177,9 @@ func (c *Coordinator) handleAgentMessage(m IncomingMessage, agent, text, lower s
 	case strings.HasPrefix(lower, "kendala ") || reNaturalKendala.MatchString(text):
 		c.cmdKendala(m, agent, text)
 
+	case strings.HasPrefix(lower, "milestone "):
+		c.cmdMilestone(m, agent, text)
+
 	case strings.HasPrefix(lower, "usul "):
 		c.cmdUsul(m, agent, text)
 
@@ -905,6 +908,21 @@ func (c *Coordinator) cmdRevisi(m IncomingMessage, text string) {
 		t.ID, t.Putaran, c.cfg.MaxRevisionRounds, c.cfg.AgentIDs[t.Agent], catatan, t.ID))
 }
 
+func (c *Coordinator) cmdMilestone(m IncomingMessage, agent, text string) {
+	id := strings.ToUpper(reTaskID.FindString(text))
+	if id == "" {
+		return
+	}
+	note := ""
+	if idx := strings.Index(strings.ToUpper(text), id); idx >= 0 {
+		note = strings.TrimSpace(strings.TrimLeft(text[idx+len(id):], ":-— "))
+	}
+	if note == "" {
+		return
+	}
+	_, _ = c.st.RecordMilestone(agent, id, store.TruncateRunes(note, 200))
+}
+
 func (c *Coordinator) cmdKendala(m IncomingMessage, agent, text string) {
 	id := strings.ToUpper(reTaskID.FindString(text))
 	if id == "" {
@@ -1433,11 +1451,17 @@ func (c *Coordinator) cmdEvaluasi(channelID, text string) {
 		"\nAudit lengkap tersimpan di tabel `task_events` (`muse-router.db`)."))
 }
 
-// RunReminderLoop checks idle tasks, daily schedules, and prunes old acked triggers.
+// RunReminderLoop checks idle tasks, daily schedules, 5-minute status summaries, and prunes old acked triggers.
 func (c *Coordinator) RunReminderLoop(ctx context.Context) {
 	remTick := time.NewTicker(time.Minute)
+	statusEvery := c.cfg.StatusInterval
+	if statusEvery <= 0 {
+		statusEvery = 5 * time.Minute
+	}
+	statusTick := time.NewTicker(statusEvery)
 	pruneTick := time.NewTicker(6 * time.Hour)
 	defer remTick.Stop()
+	defer statusTick.Stop()
 	defer pruneTick.Stop()
 
 	for {
@@ -1450,7 +1474,10 @@ func (c *Coordinator) RunReminderLoop(ctx context.Context) {
 			}
 		case <-remTick.C:
 			c.RunScheduleTick(ctx, time.Now())
+			c.RunAckWarnTick()
 			c.RunReminderTick()
+		case <-statusTick.C:
+			c.RunStatusTick(time.Now())
 		}
 	}
 }
@@ -1500,6 +1527,100 @@ func (c *Coordinator) RunReminderTick() {
 			time.Since(act.Task.Diperbarui).Round(time.Minute),
 			act.Task.JumlahPengingat, c.cfg.MaxReminders, act.Task.Status, act.Task.ID))
 	}
+}
+
+// RunAckWarnTick warns once when an active task has not been acked within AckWarnAfter.
+func (c *Coordinator) RunAckWarnTick() {
+	warnAfter := c.cfg.AckWarnAfter
+	if warnAfter <= 0 {
+		warnAfter = 5 * time.Minute
+	}
+	tasks, err := c.st.ProcessAckWarnings(warnAfter)
+	if err != nil {
+		log.Printf("ack-warn tick error: %v", err)
+		return
+	}
+	for _, t := range tasks {
+		ch := c.workChannel(t.ChannelID)
+		ref := t.Diperbarui
+		if ref.IsZero() {
+			ref = t.Dibuat
+		}
+		mention := "@" + t.Agent
+		if id := c.cfg.AgentIDs[t.Agent]; id != "" {
+			mention = "<@" + id + ">"
+		}
+		c.msg.Send(ch, fmt.Sprintf("⏳ `%s` belum di-ack %s (%s)", t.ID, mention, formatShortDur(time.Since(ref))))
+	}
+}
+
+// RunStatusTick posts one compact summary message to #room-agent every StatusInterval while active tasks exist.
+func (c *Coordinator) RunStatusTick(now time.Time) {
+	items, err := c.st.ActiveStatusSnapshot()
+	if err != nil {
+		log.Printf("status tick error: %v", err)
+		return
+	}
+	if len(items) == 0 {
+		return
+	}
+
+	hbTimeout := c.cfg.HeartbeatTimeout
+	if hbTimeout <= 0 {
+		hbTimeout = 2 * time.Minute
+	}
+
+	parts := make([]string, 0, len(items))
+	for _, it := range items {
+		t := it.Task
+		var stateStr string
+		if !t.MulaiDikerjakan.IsZero() {
+			stateStr = "dikerjakan " + formatShortDur(now.Sub(t.MulaiDikerjakan))
+		} else {
+			ref := t.Diperbarui
+			if ref.IsZero() {
+				ref = t.Dibuat
+			}
+			stateStr = "belum di-ack " + formatShortDur(now.Sub(ref))
+		}
+
+		hbStr := "heartbeat belum ada (offline?)"
+		if !it.LastHeartbeat.IsZero() {
+			hbAgo := now.Sub(it.LastHeartbeat)
+			hbStr = "heartbeat " + formatShortDur(hbAgo) + " lalu"
+			if hbAgo > hbTimeout {
+				hbStr += " (offline?)"
+			}
+		}
+
+		seg := fmt.Sprintf("%s %s: %s, %s", t.ID, t.Agent, stateStr, hbStr)
+		if it.LatestMilestone != "" {
+			seg += ", milestone: " + store.TruncateRunes(it.LatestMilestone, 50)
+		}
+		parts = append(parts, seg)
+	}
+
+	ch := c.workChannel("")
+	c.msg.Send(ch, fmt.Sprintf("📊 %s — %s", now.Format("15.04"), strings.Join(parts, " · ")))
+}
+
+func formatShortDur(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	mins := int(d.Minutes())
+	if mins < 1 {
+		return "<1m"
+	}
+	hours := mins / 60
+	remMins := mins % 60
+	if hours > 0 {
+		if remMins > 0 {
+			return fmt.Sprintf("%dj%dm", hours, remMins)
+		}
+		return fmt.Sprintf("%dj", hours)
+	}
+	return fmt.Sprintf("%dm", mins)
 }
 
 // ---------- Helpers ----------

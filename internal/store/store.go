@@ -809,14 +809,30 @@ func (s *Store) PendingTriggers(agent string) ([]Trigger, error) {
 	return list, nil
 }
 
+// AckResult describes the outcome of acknowledging a trigger.
+type AckResult struct {
+	Found       bool
+	FirstAck    bool
+	Tipe        string
+	TaskID      string
+	TaskTitle   string
+	TaskChannel string
+}
+
 // AckTrigger marks a trigger as acknowledged and sets MulaiDikerjakan on the task if it's a work trigger.
 func (s *Store) AckTrigger(agent, triggerID string) (bool, error) {
+	res, err := s.AckTriggerDetail(agent, triggerID)
+	return res.Found, err
+}
+
+// AckTriggerDetail marks a trigger as acknowledged and returns task metadata for status announcements.
+func (s *Store) AckTriggerDetail(agent, triggerID string) (AckResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	tx, err := s.db.Begin()
 	if err != nil {
-		return false, err
+		return AckResult{}, err
 	}
 	defer tx.Rollback()
 
@@ -825,35 +841,44 @@ func (s *Store) AckTrigger(agent, triggerID string) (bool, error) {
 	err = tx.QueryRow(`SELECT tipe, task_id, sudah_ack FROM triggers WHERE id = ? AND agent = ?`,
 		strings.ToUpper(strings.TrimSpace(triggerID)), agent).Scan(&tipe, &taskID, &sudahAck)
 	if err == sql.ErrNoRows {
-		return false, nil
+		return AckResult{}, nil
 	}
 	if err != nil {
-		return false, err
+		return AckResult{}, err
 	}
 
 	now := time.Now()
 	if _, err := tx.Exec(`UPDATE triggers SET sudah_ack = 1, ack_pada = ? WHERE id = ? AND agent = ?`,
 		fmtTime(now), strings.ToUpper(strings.TrimSpace(triggerID)), agent); err != nil {
-		return false, err
+		return AckResult{}, err
 	}
 	_, _ = tx.Exec(`INSERT INTO agent_heartbeats(agent, last_poll) VALUES (?, ?)
 		ON CONFLICT(agent) DO UPDATE SET last_poll = excluded.last_poll`, agent, fmtTime(now))
 
-	if sudahAck == 0 && (tipe == TrigTugas || tipe == TrigRevisi) {
-		t, err := getTaskTx(tx, taskID)
-		if err == nil && t != nil && t.MulaiDikerjakan.IsZero() {
+	res := AckResult{
+		Found:    true,
+		FirstAck: sudahAck == 0,
+		Tipe:     tipe,
+		TaskID:   taskID,
+	}
+
+	if t, err := getTaskTx(tx, taskID); err == nil && t != nil {
+		firstLine := strings.TrimSpace(strings.SplitN(t.Deskripsi, "\n", 2)[0])
+		res.TaskTitle = TruncateRunes(firstLine, 60)
+		res.TaskChannel = t.ChannelID
+		if sudahAck == 0 && (tipe == TrigTugas || tipe == TrigRevisi) && t.MulaiDikerjakan.IsZero() {
 			t.MulaiDikerjakan = now
 			if err := insertOrReplaceTaskTx(tx, t); err != nil {
-				return false, err
+				return AckResult{}, err
 			}
 			_ = addEventTx(tx, t.ID, agent, "mulai", triggerID)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
-		return false, err
+		return AckResult{}, err
 	}
-	return true, nil
+	return res, nil
 }
 
 // PruneAckedTriggers deletes acknowledged triggers older than retention.
@@ -1276,6 +1301,157 @@ func (s *Store) ProcessReminders(remindEvery time.Duration, maxReminders int, re
 		return nil, err
 	}
 	return actions, nil
+}
+
+// RecordMilestone appends a milestone event to task_events and refreshes the task's updated timestamp.
+func (s *Store) RecordMilestone(agent, taskID, note string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	t, err := getTaskTx(tx, taskID)
+	if err != nil {
+		return false, err
+	}
+	if t == nil {
+		return false, nil
+	}
+	if t.Status == StatusDitugaskan || t.Status == StatusRevisi {
+		t.Diperbarui = time.Now()
+		if err := insertOrReplaceTaskTx(tx, t); err != nil {
+			return false, err
+		}
+	}
+	if err := addEventTx(tx, t.ID, agent, "milestone", strings.TrimSpace(note)); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// ProcessAckWarnings finds active work tasks that have not been acked within ackWarnAfter
+// and records an "ack_warned" event so each un-acked task is warned at most once.
+func (s *Store) ProcessAckWarnings(ackWarnAfter time.Duration) ([]Task, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.Query(`SELECT `+taskColumns+` FROM tasks
+		WHERE archived = 0 AND status IN (?, ?) AND mulai_dikerjakan = ''`,
+		StatusDitugaskan, StatusRevisi)
+	if err != nil {
+		return nil, err
+	}
+	var candidates []*Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		candidates = append(candidates, t)
+	}
+	rows.Close()
+
+	now := time.Now()
+	var warned []Task
+	for _, t := range candidates {
+		ref := t.Diperbarui
+		if ref.IsZero() {
+			ref = t.Dibuat
+		}
+		if now.Sub(ref) < ackWarnAfter {
+			continue
+		}
+		var count int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM task_events WHERE task_id = ? AND peristiwa = 'ack_warned'`, t.ID).Scan(&count); err != nil {
+			return nil, err
+		}
+		if count > 0 {
+			continue
+		}
+		if err := addEventTx(tx, t.ID, t.Agent, "ack_warned", ""); err != nil {
+			return nil, err
+		}
+		warned = append(warned, *t)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return warned, nil
+}
+
+// ActiveTaskStatus holds live status details for an in-progress task.
+type ActiveTaskStatus struct {
+	Task            Task
+	LastHeartbeat   time.Time
+	LatestMilestone string
+}
+
+// ActiveStatusSnapshot returns all currently active work tasks along with agent heartbeats and latest milestone.
+func (s *Store) ActiveStatusSnapshot() ([]ActiveTaskStatus, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	rows, err := s.db.Query(`SELECT `+taskColumns+` FROM tasks
+		WHERE archived = 0 AND status IN (?, ?) ORDER BY id ASC`,
+		StatusDitugaskan, StatusRevisi)
+	if err != nil {
+		return nil, err
+	}
+	var tasks []*Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			rows.Close()
+			return nil, err
+		}
+		tasks = append(tasks, t)
+	}
+	rows.Close()
+
+	if len(tasks) == 0 {
+		return nil, nil
+	}
+
+	hbMap := map[string]time.Time{}
+	hbRows, err := s.db.Query(`SELECT agent, last_poll FROM agent_heartbeats`)
+	if err == nil {
+		for hbRows.Next() {
+			var ag, raw string
+			if err := hbRows.Scan(&ag, &raw); err == nil {
+				if ts := parseTime(raw); !ts.IsZero() {
+					hbMap[ag] = ts
+				}
+			}
+		}
+		hbRows.Close()
+	}
+
+	out := make([]ActiveTaskStatus, 0, len(tasks))
+	for _, t := range tasks {
+		var milestone string
+		_ = s.db.QueryRow(`SELECT detail FROM task_events WHERE task_id = ? AND peristiwa = 'milestone' ORDER BY id DESC LIMIT 1`, t.ID).Scan(&milestone)
+		out = append(out, ActiveTaskStatus{
+			Task:            *t,
+			LastHeartbeat:   hbMap[t.Agent],
+			LatestMilestone: milestone,
+		})
+	}
+	return out, nil
 }
 
 // ---------- SQL helpers ----------
