@@ -158,7 +158,7 @@ func Load(dryRun bool) (Config, error) {
 	}
 
 	if rawSkills := strings.TrimSpace(os.Getenv("AGENT_SKILLS")); rawSkills != "" {
-		c.parseKeyValues(rawSkills, c.AgentSkills, ";,")
+		c.parseKeyValues(rawSkills, c.AgentSkills)
 	}
 	if rawTokens := strings.TrimSpace(os.Getenv("AGENT_TOKENS")); rawTokens != "" {
 		if err := c.parseAgentTokens(rawTokens); err != nil {
@@ -242,7 +242,7 @@ func (c *Config) parseAliases(raw string) error {
 	return nil
 }
 
-func (c *Config) parseKeyValues(raw string, dst map[string]string, sep string) {
+func (c *Config) parseKeyValues(raw string, dst map[string]string) {
 	// Support semicolon or comma separated entries: budi:riset cepat;claude:koding
 	splitter := ";"
 	if !strings.Contains(raw, ";") {

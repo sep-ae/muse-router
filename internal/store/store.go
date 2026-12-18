@@ -703,6 +703,10 @@ func (s *Store) ArchiveCompleted(olderThan time.Duration) (int, error) {
 			}
 		}
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
 	rows.Close()
 
 	for _, id := range ids {
@@ -779,6 +783,9 @@ func (s *Store) GetHeartbeats() (map[string]time.Time, error) {
 			}
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -805,6 +812,9 @@ func (s *Store) PendingTriggers(agent string) ([]Trigger, error) {
 		tr.Dibuat = parseTime(dibuat)
 		tr.SudahAck = ack != 0
 		list = append(list, tr)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return list, nil
 }
@@ -927,6 +937,9 @@ func (s *Store) GetActivities() (map[string]Aktivitas, error) {
 		}
 		ak.Waktu = parseTime(w)
 		out[ak.Agent] = ak
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -1144,6 +1157,9 @@ func (s *Store) ListSchedules() ([]Schedule, error) {
 		sc.Aktif = aktif != 0
 		out = append(out, sc)
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -1189,6 +1205,10 @@ func (s *Store) PopDueSchedules(now time.Time) ([]Schedule, error) {
 		sc.Aktif = aktif != 0
 		sc.TerakhirJalan = today
 		due = append(due, sc)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
 	}
 	rows.Close()
 
@@ -1236,6 +1256,10 @@ func (s *Store) ProcessReminders(remindEvery time.Duration, maxReminders int, re
 			return nil, err
 		}
 		candidates = append(candidates, t)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
 	}
 	rows.Close()
 
@@ -1363,6 +1387,10 @@ func (s *Store) ProcessAckWarnings(ackWarnAfter time.Duration) ([]Task, error) {
 		}
 		candidates = append(candidates, t)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
 	rows.Close()
 
 	now := time.Now()
@@ -1421,6 +1449,10 @@ func (s *Store) ActiveStatusSnapshot() ([]ActiveTaskStatus, error) {
 		}
 		tasks = append(tasks, t)
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
 	rows.Close()
 
 	if len(tasks) == 0 {
@@ -1438,6 +1470,7 @@ func (s *Store) ActiveStatusSnapshot() ([]ActiveTaskStatus, error) {
 				}
 			}
 		}
+		_ = hbRows.Err()
 		hbRows.Close()
 	}
 

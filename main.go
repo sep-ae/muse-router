@@ -215,6 +215,9 @@ func runInteractiveChat(cfg config.Config, st *store.Store, rt *router.Router) {
 			fmt.Printf("\n🤖 [Satpam -> #%s]:\n%s\n", rep.ChannelID, pretty)
 		}
 	}
+	if err := sc.Err(); err != nil {
+		log.Printf("chat scanner error: %v", err)
+	}
 }
 
 func prettifyMentions(s string, cfg config.Config) string {

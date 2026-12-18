@@ -178,13 +178,13 @@ func (c *Coordinator) handleAgentMessage(m IncomingMessage, agent, text, lower s
 		c.cmdKendala(m, agent, text)
 
 	case strings.HasPrefix(lower, "milestone "):
-		c.cmdMilestone(m, agent, text)
+		c.cmdMilestone(agent, text)
 
 	case strings.HasPrefix(lower, "usul "):
 		c.cmdUsul(m, agent, text)
 
 	case isReviewer && (strings.HasPrefix(lower, "acc ") || strings.HasPrefix(lower, "setuju ")):
-		c.cmdAccUsul(m, text)
+		c.cmdAccUsul(text)
 
 	case isReviewer && strings.HasPrefix(lower, "tolak "):
 		c.cmdTolakUsul(m, text)
@@ -607,7 +607,7 @@ func (c *Coordinator) cmdUsul(m IncomingMessage, proposer, text string) {
 		wlSummary, c.cfg.AgentIDs[c.cfg.Reviewer], t.ID, t.ID, t.ID))
 }
 
-func (c *Coordinator) cmdAccUsul(m IncomingMessage, text string) {
+func (c *Coordinator) cmdAccUsul(text string) {
 	id := strings.ToUpper(reTaskID.FindString(text))
 	if id == "" {
 		return
@@ -908,7 +908,7 @@ func (c *Coordinator) cmdRevisi(m IncomingMessage, text string) {
 		t.ID, t.Putaran, c.cfg.MaxRevisionRounds, c.cfg.AgentIDs[t.Agent], catatan, t.ID))
 }
 
-func (c *Coordinator) cmdMilestone(m IncomingMessage, agent, text string) {
+func (c *Coordinator) cmdMilestone(agent, text string) {
 	id := strings.ToUpper(reTaskID.FindString(text))
 	if id == "" {
 		return
